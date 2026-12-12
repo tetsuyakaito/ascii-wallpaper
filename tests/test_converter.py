@@ -1,0 +1,333 @@
+"""Deterministic tests for the public image-to-ASCII conversion API."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import sys
+
+import pytest
+from PIL import Image
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import converter
+
+
+@pytest.fixture
+def image_factory(tmp_path: Path):
+    """Return a helper that creates temporary Pillow images for a test."""
+
+    def create_image(
+        name: str,
+        color: tuple[int, ...],
+        size: tuple[int, int] = (8, 4),
+        mode: str = "RGB",
+        image_format: str | None = None,
+    ) -> Path:
+        path = tmp_path / name
+        image = Image.new(mode, size, color)
+        image.save(path, format=image_format)
+        return path
+
+    return create_image
+
+
+@pytest.mark.parametrize(
+    ("rgb", "expected"),
+    [
+        ((0, 0, 0), 0.0),
+        ((255, 255, 255), 255.0),
+        ((255, 0, 0), 76.245),
+        ((0, 255, 0), 149.685),
+        ((0, 0, 255), 29.07),
+        ((128, 128, 128), 128.0),
+    ],
+)
+def test_calculate_luminance_known_colors(
+    rgb: tuple[int, int, int], expected: float
+) -> None:
+    assert converter.calculate_luminance(rgb) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("brightness", "expected"),
+    [(0, 0.0), (255, 255.0)],
+)
+def test_luminance_boundary_values(brightness: int, expected: float) -> None:
+    assert converter.calculate_luminance((brightness,) * 3) == expected
+
+
+def test_character_mapping_endpoints_and_intermediate_value() -> None:
+    charset = " .#"
+    assert converter.map_brightness_to_character(0, charset) == " "
+    assert converter.map_brightness_to_character(255, charset) == "#"
+    assert converter.map_brightness_to_character(128, charset) == "."
+
+
+def test_character_mapping_clamps_out_of_range_values() -> None:
+    charset = "abc"
+    assert converter.map_brightness_to_character(-500, charset) == "a"
+    assert converter.map_brightness_to_character(500, charset) == "c"
+
+
+@pytest.mark.parametrize("charset", ["", "x"])
+def test_character_mapping_rejects_empty_or_single_character_palettes(
+    charset: str,
+) -> None:
+    with pytest.raises(ValueError):
+        converter.map_brightness_to_character(128, charset)
+
+
+def test_character_mapping_rejects_duplicate_palette_characters() -> None:
+    with pytest.raises(ValueError, match="duplicate"):
+        converter.map_brightness_to_character(128, "aba")
+
+
+def test_load_valid_jpeg_and_png(image_factory) -> None:
+    jpeg_path = image_factory("valid.jpg", (13, 97, 201), image_format="JPEG")
+    png_path = image_factory("valid.png", (13, 97, 201), image_format="PNG")
+
+    for path in (jpeg_path, png_path):
+        image = converter.load_image(path)
+        assert image.mode == "RGB"
+        assert image.size == (8, 4)
+
+    # PNG is lossless, so its source RGB channels should be retained exactly.
+    assert converter.load_image(png_path).getpixel((0, 0)) == (13, 97, 201)
+
+
+def test_load_transparent_png_composites_over_white(image_factory) -> None:
+    path = image_factory(
+        "transparent.png", (12, 34, 56, 0), mode="RGBA", image_format="PNG"
+    )
+    image = converter.load_image(path)
+    assert image.mode == "RGB"
+    assert image.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_load_rejects_unsupported_file(tmp_path: Path) -> None:
+    path = tmp_path / "notes.txt"
+    path.write_text("plain text, not an image", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unsupported or unrecognized"):
+        converter.load_image(path)
+
+
+def test_load_missing_file_reports_file_not_found(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        converter.load_image(tmp_path / "missing.png")
+
+
+def test_load_rejects_corrupted_image(tmp_path: Path) -> None:
+    path = tmp_path / "corrupted.jpg"
+    Image.new("RGB", (64, 48), (20, 80, 150)).save(path, format="JPEG")
+    encoded = path.read_bytes()
+    path.write_bytes(encoded[: len(encoded) // 2])
+
+    with pytest.raises(ValueError):
+        converter.load_image(path)
+
+
+@pytest.mark.parametrize(
+    ("size", "output_width", "aspect", "expected"),
+    [
+        ((160, 90), 100, 0.5, (100, 28)),  # landscape
+        ((90, 160), 100, 0.5, (100, 89)),  # portrait
+        ((100, 100), 80, 0.5, (80, 40)),  # square
+        ((10000, 1), 80, 0.5, (80, 1)),  # extremely wide, minimum one row
+        ((1, 10000), 10, 0.5, (10, 50000)),  # extremely tall
+        ((200, 100), 100, 1.0, (100, 50)),  # alternate character shape
+        ((200, 100), 100, 0.75, (100, 38)),
+    ],
+)
+def test_calculate_output_dimensions(
+    size: tuple[int, int],
+    output_width: int,
+    aspect: float,
+    expected: tuple[int, int],
+) -> None:
+    assert converter.calculate_output_dimensions(
+        size[0], size[1], output_width, aspect
+    ) == expected
+
+
+@pytest.mark.parametrize("width", [0, -1, 1.5, True])
+def test_calculate_output_dimensions_rejects_invalid_width(width) -> None:
+    with pytest.raises(ValueError, match="positive integer"):
+        converter.calculate_output_dimensions(10, 10, width)
+
+
+@pytest.mark.parametrize("aspect", [0, -0.5, float("nan"), float("inf")])
+def test_calculate_output_dimensions_rejects_invalid_aspect(aspect: float) -> None:
+    with pytest.raises(ValueError, match="aspect ratio"):
+        converter.calculate_output_dimensions(10, 10, 10, aspect)
+
+
+def test_resize_image_uses_calculated_dimensions() -> None:
+    source = Image.new("RGB", (40, 20), (0, 0, 0))
+    resized = converter.resize_image(source, 30, char_aspect_ratio=0.5)
+    assert resized.size == (30, 8)
+    assert resized.mode == "RGB"
+
+
+def test_luminance_adjustments_and_defaults() -> None:
+    assert converter.adjust_luminance(91) == pytest.approx(91)
+    assert converter.adjust_luminance(80, brightness=1.5) == pytest.approx(120)
+    assert converter.adjust_luminance(80, contrast=2) == pytest.approx(32.5)
+    assert converter.adjust_luminance(64, gamma=2) == pytest.approx(127.7497553814)
+    assert converter.adjust_luminance(64, gamma=0.5) == pytest.approx(16.0627450980)
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"brightness": -1},
+        {"contrast": float("inf")},
+        {"gamma": 0},
+        {"gamma": float("nan")},
+    ],
+)
+def test_luminance_adjustments_reject_invalid_parameters(kwargs) -> None:
+    with pytest.raises(ValueError):
+        converter.adjust_luminance(100, **kwargs)
+
+
+@pytest.mark.parametrize(
+    ("rgb", "expected"),
+    [
+        ((255, 0, 0), (255, 0, 0)),
+        ((0, 255, 0), (0, 255, 0)),
+        ((0, 0, 255), (0, 0, 255)),
+        ((0, 0, 0), (0, 0, 0)),
+        ((255, 255, 255), (255, 255, 255)),
+        ((128, 128, 128), (128, 128, 128)),
+    ],
+)
+def test_color_cells_preserve_rgb(image_factory, rgb, expected) -> None:
+    path = image_factory("color.png", rgb, image_format="PNG")
+    cells = converter.convert_to_cells(path, output_width=8, char_aspect_ratio=1)
+    assert {(cell.red, cell.green, cell.blue) for row in cells for cell in row} == {
+        expected
+    }
+    assert all(
+        cell.character
+        == converter.map_brightness_to_character(converter.calculate_luminance(rgb))
+        for row in cells
+        for cell in row
+    )
+
+
+@pytest.mark.parametrize(
+    ("rgb", "expected_index"),
+    [
+        ((255, 0, 0), 196),
+        ((0, 255, 0), 46),
+        ((0, 0, 255), 21),
+        ((0, 0, 0), 16),
+        ((255, 255, 255), 231),
+        ((128, 128, 128), 244),
+    ],
+)
+def test_rgb_to_256_color_quantization(rgb, expected_index: int) -> None:
+    assert converter.rgb_to_256_color_index(rgb) == expected_index
+
+
+def test_truecolor_rendering_emits_foreground_and_reset_sequences() -> None:
+    cells = [[
+        converter.RenderedCell(" ", 255, 0, 0),
+        converter.RenderedCell("X", 0, 255, 0),
+    ], [
+        converter.RenderedCell("B", 0, 0, 255),
+        converter.RenderedCell(" ", 0, 0, 255),
+    ]]
+    output = converter.render_cells(cells, color_mode="truecolor")
+    assert "\x1b[38;2;255;0;0m " in output
+    assert "\x1b[38;2;0;255;0mX" in output
+    assert "\x1b[0m\n" in output
+    assert output.count("\x1b[0m") == 2
+    assert output.endswith("\x1b[0m")
+
+
+def test_256color_rendering_emits_palette_index_and_reset() -> None:
+    cells = [[converter.RenderedCell("R", 255, 0, 0)]]
+    assert converter.render_cells(cells, "256color") == (
+        "\x1b[38;5;196mR\x1b[0m"
+    )
+
+
+def test_monochrome_and_no_color_rendering_are_plain_text(image_factory) -> None:
+    path = image_factory("compat.png", (120, 30, 200), image_format="PNG")
+    cells = converter.convert_to_cells(path, output_width=8, char_aspect_ratio=1)
+    expected = converter.convert_to_ascii(
+        path, output_width=8, char_aspect_ratio=1
+    )
+    assert converter.render_cells(cells, "monochrome") == expected
+    assert converter.render_cells(cells, "truecolor", no_color=True) == expected
+    assert "\x1b[" not in converter.render_cells(cells, "truecolor", no_color=True)
+
+
+def test_save_ascii_writes_utf8_and_colored_output(tmp_path: Path) -> None:
+    output_path = tmp_path / "ascii.txt"
+    text = "é猫\nASCII"
+    converter.save_ascii(text, output_path)
+    assert output_path.read_bytes() == text.encode("utf-8")
+
+    colored = converter.render_cells(
+        [[converter.RenderedCell("R", 255, 0, 0)]], "truecolor"
+    )
+    color_path = tmp_path / "colored.txt"
+    converter.save_ascii(colored, color_path)
+    assert color_path.read_text(encoding="utf-8") == colored
+    assert "\x1b[38;2;255;0;0m" in color_path.read_text(encoding="utf-8")
+
+
+def test_save_ascii_reports_missing_output_directory(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        converter.save_ascii("output", tmp_path / "missing" / "ascii.txt")
+
+
+def test_full_monochrome_and_color_pipeline(image_factory) -> None:
+    path = image_factory("integration.png", (180, 60, 30), size=(12, 8), image_format="PNG")
+    monochrome = converter.convert_to_ascii(path, output_width=9, dither=True)
+    cells = converter.convert_to_cells(path, output_width=9, dither=True)
+    color_text = converter.render_cells(cells, "truecolor")
+
+    assert len(monochrome.splitlines()) == 3
+    assert all(len(row) == 9 for row in monochrome.splitlines())
+    assert len(cells) == 3 and all(len(row) == 9 for row in cells)
+    assert "\x1b[38;2;180;60;30m" in color_text
+    assert color_text.count("\x1b[0m") == len(cells)
+
+
+def test_cli_preserves_monochrome_and_supports_colored_plain_and_file_output(
+    image_factory, tmp_path: Path, capsys
+) -> None:
+    path = image_factory("cli.png", (30, 150, 220), image_format="PNG")
+    mono_expected = converter.convert_to_ascii(
+        path, output_width=8, char_aspect_ratio=1
+    )
+
+    assert converter.main([str(path), "--width", "8", "--aspect", "1"]) == 0
+    assert capsys.readouterr().out == mono_expected + "\n"
+
+    output_path = tmp_path / "colored.txt"
+    assert converter.main(
+        [
+            str(path), "--width", "8", "--aspect", "1",
+            "--color-mode", "truecolor", "--output", str(output_path),
+        ]
+    ) == 0
+    colored_output = capsys.readouterr()
+    assert "\x1b[38;2;30;150;220m" in colored_output.out
+    assert "Saved ASCII art" in colored_output.err
+    assert output_path.read_text(encoding="utf-8") == colored_output.out.rstrip("\n")
+
+    assert converter.main(
+        [
+            str(path), "--width", "8", "--aspect", "1",
+            "--color-mode", "256color", "--no-color",
+        ]
+    ) == 0
+    plain_output = capsys.readouterr().out
+    assert "\x1b[" not in plain_output
