@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from PIL import Image
+import converter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -33,6 +34,7 @@ class FakeSurface:
         self._size = size
         self._ink_pixels = ink_pixels
         self.fills: list[tuple[int, int, int]] = []
+        self.fill_rects: list[tuple[int, int, int, int] | None] = []
         self.blits: list[tuple[Any, tuple[int, int]]] = []
 
     def get_size(self) -> tuple[int, int]:
@@ -42,8 +44,9 @@ class FakeSurface:
         index = position[1] * self._size[0] + position[0]
         return SimpleNamespace(a=255 if index < self._ink_pixels else 0)
 
-    def fill(self, color: tuple[int, int, int]) -> None:
+    def fill(self, color: tuple[int, int, int], rect=None) -> None:
         self.fills.append(color)
+        self.fill_rects.append(rect)
 
     def blit(self, surface: Any, position: tuple[int, int]) -> None:
         self.blits.append((surface, position))
@@ -200,6 +203,17 @@ def test_glyph_coverage_calibration_orders_density_and_caches_results() -> None:
     renderer.close()
 
 
+def test_video_glyph_profile_calibration_uses_font_and_caches_results() -> None:
+    pygame = FakePygame({"-": 0.2, "|": 0.4, "/": 0.3, "\\": 0.3})
+    renderer = PygameRenderer(RendererConfig(font_size=16), pygame_module=pygame)
+    first = renderer.calibrate_video_glyph_profiles()
+    second = renderer.calibrate_video_glyph_profiles()
+    assert first == second
+    assert {"-", "|", "/", "\\"} <= first.keys()
+    assert len(renderer._glyph_profile_cache) == 1
+    renderer.close()
+
+
 def test_renderer_exposes_actual_font_cell_metrics() -> None:
     renderer = PygameRenderer(RendererConfig(font_size=20), pygame_module=FakePygame())
     assert renderer.cell_metrics == (10, 20)
@@ -300,6 +314,30 @@ def test_video_playback_controls_queue_pause_and_restart_commands() -> None:
     assert renderer.process_events()
     assert renderer.consume_control_commands() == ["toggle_pause", "restart"]
     assert renderer.consume_control_commands() == []
+    renderer.close()
+
+
+def test_video_cell_background_reconstruction_renders_under_glyph() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(80, 40), color_mode="truecolor"), pygame_module=pygame
+    )
+    cell = converter.RenderedCell("#", 200, 100, 50, (20, 30, 40))
+    renderer.render_frame(FakeFrame([[cell]]))
+    assert renderer._screen.fills[-1] == (20, 30, 40)
+    assert renderer._screen.fill_rects[-1] == (36, 12, 8, 16)
+    assert len(renderer._screen.blits) == 1
+    renderer.close()
+
+
+def test_256color_video_background_is_quantized_to_palette() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(80, 40), color_mode="256color"), pygame_module=pygame
+    )
+    cell = converter.RenderedCell("#", 200, 100, 50, (238, 12, 52))
+    renderer.render_frame(FakeFrame([[cell]]))
+    assert renderer._screen.fills[-1] == rgb_to_xterm256((238, 12, 52))
     renderer.close()
 
 

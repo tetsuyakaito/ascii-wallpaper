@@ -30,6 +30,7 @@ class RenderedCell:
     red: int
     green: int
     blue: int
+    background: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -44,6 +45,12 @@ class RenderedCell:
             for channel in channels
         ):
             raise ValueError("Rendered cell RGB channels must be integers from 0 to 255.")
+        if self.background is not None and (
+            not isinstance(self.background, tuple)
+            or len(self.background) != 3
+            or any(not isinstance(channel, int) or not 0 <= channel <= 255 for channel in self.background)
+        ):
+            raise ValueError("Rendered cell background must be an RGB tuple or None.")
 
 
 def _validate_charset(charset: str) -> None:

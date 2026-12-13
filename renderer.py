@@ -9,6 +9,7 @@ consume the same frame representation.
 from __future__ import annotations
 
 import math
+import sys
 import time
 from collections import OrderedDict, deque
 from dataclasses import dataclass
@@ -296,13 +297,24 @@ class PygameRenderer:
                 import pygame as pygame_module
             except ImportError as error:
                 raise RuntimeError(
-                    "Pygame is required for preview rendering; install pygame in the active environment."
+                    "Pygame is required for preview rendering, but it is not "
+                    f"installed for this interpreter ({sys.executable}). The "
+                    ".venv virtualenv was probably not activated. Activate "
+                    "it with `source .venv/bin/activate` (bash/zsh) or "
+                    "`source .venv/bin/activate.fish` (fish — the plain "
+                    "`activate` script is bash/zsh syntax and fails in "
+                    "fish), install dependencies with "
+                    f"`{sys.executable} -m pip install -r requirements.txt`, "
+                    "or skip activation entirely with "
+                    "`./run_preview.sh <args>` (bash/zsh/fish) or "
+                    "`./run_preview.fish <args>` (fish)."
                 ) from error
         self._pygame = pygame_module
         self._closed = False
         self._fullscreen = self.config.fullscreen
         self._font_cache: dict[tuple[str, int], Any] = {}
         self._glyph_coverage_cache: dict[tuple[Any, ...], dict[str, float]] = {}
+        self._glyph_profile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._glyph_cache = GlyphSurfaceCache(self.config.max_glyph_cache_entries)
         self._control_commands: deque[str] = deque()
 
@@ -374,6 +386,22 @@ class PygameRenderer:
             self._glyph_coverage_cache[key] = coverage
             cached = coverage
         return dict(cached)
+
+    def calibrate_video_glyph_profiles(self) -> dict[str, Any]:
+        """Measure coverage and stroke direction for video-mode glyphs."""
+        import converter
+        from video_analysis import VIDEO_DIRECTION_GLYPHS, calibrate_glyph_profiles
+
+        charset = "".join(dict.fromkeys(converter.DEFAULT_CHARSET + VIDEO_DIRECTION_GLYPHS))
+        key = (self._font_path, self.config.font_size, charset, self.config.antialias, self.cell_metrics)
+        profiles = self._glyph_profile_cache.get(key)
+        if profiles is None:
+            profiles = calibrate_glyph_profiles(
+                self._font, charset, cell_size=self.cell_metrics,
+                antialias=self.config.antialias,
+            )
+            self._glyph_profile_cache[key] = profiles
+        return dict(profiles)
 
     def _set_display_mode(self, size: tuple[int, int] | None = None) -> Any:
         if self._fullscreen:
@@ -505,10 +533,25 @@ class PygameRenderer:
 
         for y, row in enumerate(rows):
             for x, cell in enumerate(row):
+                position_x = origin_x + x * slot_width
+                position_y = origin_y + y * slot_height
+                cell_background = getattr(cell, "background", None)
+                render_background = tuple(self.config.background_color)
+                if cell_background is not None and self.config.color_mode != "monochrome":
+                    render_background = (
+                        rgb_to_xterm256(cell_background)
+                        if self.config.color_mode == "256color"
+                        else cell_background
+                    )
+                    if render_background != tuple(self.config.background_color):
+                        self._screen.fill(
+                            render_background,
+                            (position_x, position_y, slot_width, slot_height),
+                        )
                 if cell.character == " ":
                     continue
                 color = self._foreground(cell)
-                if color == tuple(self.config.background_color):
+                if color == render_background:
                     continue
                 glyph = self._glyph_surface(
                     cell.character,
@@ -518,8 +561,8 @@ class PygameRenderer:
                 )
                 glyph_width, glyph_height = glyph.get_size()
                 position = (
-                    origin_x + x * slot_width + (slot_width - glyph_width) // 2,
-                    origin_y + y * slot_height + (slot_height - glyph_height) // 2,
+                    position_x + (slot_width - glyph_width) // 2,
+                    position_y + (slot_height - glyph_height) // 2,
                 )
                 self._screen.blit(glyph, position)
 
@@ -542,6 +585,7 @@ class PygameRenderer:
         self._glyph_cache.clear()
         self._font_cache.clear()
         self._glyph_coverage_cache.clear()
+        self._glyph_profile_cache.clear()
         self._pygame.display.quit()
         self._pygame.font.quit()
         self._pygame.quit()

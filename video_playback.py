@@ -15,6 +15,7 @@ from typing import Any, Callable, Mapping
 
 import converter
 from video_source import VideoFrame, VideoSource, VideoSourceError
+from video_analysis import GlyphProfile, VideoFrameAnalyzer
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +42,8 @@ class VideoPlaybackSnapshot:
     playback_latency_ms: float
     frames_rendered: int
     dropped_frames: int
+    direction_analysis_ms: float = 0.0
+    optical_flow_ms: float = 0.0
 
 
 class VideoPlayback:
@@ -60,6 +63,10 @@ class VideoPlayback:
         sleeper: Callable[[float], None] = time.sleep,
         convert_frame: Callable[..., list[list[converter.RenderedCell]]] = converter.convert_image_to_cells,
         max_catch_up_frames: int = 120,
+        temporal_stability: bool = True,
+        directional_rendering: bool = True,
+        color_reconstruction: bool = True,
+        glyph_profiles: Mapping[str, GlyphProfile] | None = None,
     ) -> None:
         if not isinstance(output_width, int) or isinstance(output_width, bool) or output_width < 1:
             raise ValueError("Output width must be a positive integer.")
@@ -77,6 +84,25 @@ class VideoPlayback:
         self._clock = clock
         self._sleeper = sleeper
         self._convert_frame = convert_frame
+        if glyph_profiles is None:
+            calibrate = getattr(renderer, "calibrate_video_glyph_profiles", None)
+            glyph_profiles = calibrate() if calibrate is not None else None
+        if glyph_coverage is None and glyph_profiles:
+            glyph_coverage = {
+                character: profile.coverage
+                for character, profile in glyph_profiles.items()
+                if character in converter.DEFAULT_CHARSET
+            }
+        self.analyzer = VideoFrameAnalyzer(
+            output_width=output_width,
+            char_aspect_ratio=char_aspect_ratio,
+            glyph_profiles=glyph_profiles,
+            glyph_coverage=glyph_coverage,
+            temporal_stability=temporal_stability,
+            directional_rendering=directional_rendering,
+            color_reconstruction=color_reconstruction,
+            convert_frame=convert_frame,
+        )
         self.max_catch_up_frames = max_catch_up_frames
         self.paused = False
         self._paused_at: float | None = None
@@ -89,6 +115,8 @@ class VideoPlayback:
         self._conversion_times: deque[float] = deque(maxlen=60)
         self._render_times: deque[float] = deque(maxlen=60)
         self._processing_times: deque[float] = deque(maxlen=60)
+        self._analysis_times: deque[float] = deque(maxlen=60)
+        self._flow_times: deque[float] = deque(maxlen=60)
         self._latencies: deque[float] = deque(maxlen=60)
         self.frames_rendered = 0
         self.dropped_frames = 0
@@ -109,6 +137,7 @@ class VideoPlayback:
 
     def restart(self) -> None:
         self.source.restart()
+        self.analyzer.reset()
         self._origin = self._clock()
         self._first_timestamp = None
         self._loop_offset = 0.0
@@ -182,6 +211,8 @@ class VideoPlayback:
             mean(self._latencies) * 1000,
             self.frames_rendered,
             self.dropped_frames,
+            mean(self._analysis_times),
+            mean(self._flow_times),
         )
 
     def run(self, max_frames: int | None = None) -> VideoPlaybackSnapshot:
@@ -233,14 +264,10 @@ class VideoPlayback:
                     skipped += 1
                     pending = self._next_frame()
 
-                started = self._clock()
-                cells = self._convert_frame(
-                    selected.image,
-                    output_width=self.output_width,
-                    char_aspect_ratio=self.char_aspect_ratio,
-                    glyph_coverage=self.glyph_coverage,
-                )
-                self._conversion_times.append(max(0.0, self._clock() - started))
+                cells = self.analyzer.convert(selected.image)
+                self._conversion_times.append(self.analyzer.conversion_ms / 1000.0)
+                self._analysis_times.append(self.analyzer.analysis_ms)
+                self._flow_times.append(self.analyzer.optical_flow_ms)
                 rendered = VideoPlaybackFrame(
                     selected.timestamp, tuple(tuple(row) for row in cells)
                 )
@@ -249,7 +276,9 @@ class VideoPlayback:
                 completed = self._clock()
                 self._render_times.append(max(0.0, completed - started))
                 self._processing_times.append(
-                    max(0.0, self._conversion_times[-1] + self._render_times[-1])
+                    max(0.0, self._conversion_times[-1]
+                        + self._analysis_times[-1] / 1000.0
+                        + self._flow_times[-1] / 1000.0 + self._render_times[-1])
                 )
                 self._latencies.append(max(0.0, completed - self._deadline(selected.timestamp)))
                 self._completed_at.append(completed)

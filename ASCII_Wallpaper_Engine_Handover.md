@@ -784,3 +784,45 @@ exists. - Any mismatch with this handover. - A proposed next small step.
 Then stop and ask the user before editing anything.
 
 **Do not implement audio. Do not modify code during the first audit.**
+
+------------------------------------------------------------------------
+
+## 15. Living-ASCII-inspired video rendering (2026-12-13)
+
+Implementation is on branch `feature/living-ascii-video-rendering` and adapts
+ideas from upstream `yusen-dev/living-ascii` commit
+`510bd644e88d37a40a0143e8c926ad989f60da32`.
+
+The video-only path computes low-resolution structure tensors and doubled-angle
+cell directions, chooses glyphs calibrated against the active Pygame font,
+optionally stabilizes choices with low-resolution OpenCV Farneback optical
+flow, and applies a measured-coverage per-cell colour solve. Flow is optional
+and video state is isolated in `VideoFrameAnalyzer`; image mode and
+`AnimationEngine` behavior remain as before. See
+`docs/living_ascii_video_rendering.md` for algorithms, dependency setup,
+measurements, visual comparisons, commands, and limitations. Upstream credit
+and MIT license text are in `THIRD_PARTY_NOTICES.md`.
+
+Optional flow dependency is in `requirements-optical-flow.txt`; it is not part
+of core `requirements.txt`. Without OpenCV, Pillow/Python direction analysis
+remains available and optical-flow stabilization is skipped.
+
+Same-frame comparison for `samples/vid1.mp4`, frame 30 (PTS 1.0s), 80×24 cells,
+truecolor, measured mean absolute RGB error 142.9 (prior renderer) versus 11.7
+(Living-ASCII colour solve); 256-colour mode measured 16.8. Truecolor and
+palette comparisons are saved at `output/living_ascii_video/vid1/` and
+`output/living_ascii_video/vid1_256/`.
+
+The full project test suite passed with 153 tests after this phase.
+
+The timed benchmark at 720×408, width 80, 30 frames measured 13.20 FPS with
+the enhanced path (38 dropped frames, 90.6ms mean latency); the same-run
+existing-path baseline measured 29.30 FPS (1 drop, 44.1ms latency). Direction
+analysis averaged 27.0ms, flow 7.5ms, rendering 11.8ms, and full frame
+processing 67.0ms. Peak RSS was 182.6 MiB and Python traced memory was 8.5 MiB.
+At width 120 on `samples/vid2.mp4` (736×414), 15 requested frames measured
+6.98 FPS, 47 drops, and 157.3ms latency; direction analysis averaged 52.0ms.
+Python allocation tracing runs outside timed playback. Re-run
+`python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30`
+after code or dependency changes; do not compare that baseline directly with
+the older traced run documented in `docs/video_support.md`.
