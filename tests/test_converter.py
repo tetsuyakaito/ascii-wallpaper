@@ -72,6 +72,37 @@ def test_character_mapping_clamps_out_of_range_values() -> None:
     assert converter.map_brightness_to_character(500, charset) == "c"
 
 
+def test_calibrated_character_mapping_is_monotonic_by_measured_coverage() -> None:
+    charset = "ABC"
+    coverage = {"A": 0.8, "B": 0.6, "C": 0.15}
+    mapped = [
+        converter.map_brightness_to_calibrated_character(value, charset, coverage)
+        for value in (0, 64, 128, 192, 255)
+    ]
+    densities = [coverage[character] for character in mapped]
+    assert densities == sorted(densities, reverse=True)
+    assert mapped[0] == "A"
+    assert mapped[-1] == "C"
+
+
+def test_calibrated_mapping_uses_measured_density_not_even_palette_indices() -> None:
+    charset = "abcd"
+    coverage = {"a": 0.9, "b": 0.88, "c": 0.3, "d": 0.0}
+    # Index-even quantization would choose b here; measured coverage is closer to c.
+    assert converter.map_brightness_to_calibrated_character(100, charset, coverage) == "c"
+
+
+def test_near_duplicate_glyph_densities_collapse_deterministically() -> None:
+    charset = "abc"
+    coverage = {"a": 0.5, "b": 0.501, "c": 0.1}
+    mapped = {
+        converter.map_brightness_to_calibrated_character(value, charset, coverage)
+        for value in range(256)
+    }
+    assert "b" not in mapped
+    assert mapped <= {"a", "c"}
+
+
 @pytest.mark.parametrize("charset", ["", "x"])
 def test_character_mapping_rejects_empty_or_single_character_palettes(
     charset: str,
@@ -152,6 +183,27 @@ def test_calculate_output_dimensions(
     ) == expected
 
 
+@pytest.mark.parametrize(
+    ("metrics", "expected"),
+    [((10, 19), 10 / 19), ((8, 16), 0.5), ((20, 10), 2.0)],
+)
+def test_font_metrics_derive_character_aspect_ratio(metrics, expected) -> None:
+    assert converter.calculate_character_aspect_ratio(*metrics) == pytest.approx(expected)
+
+
+def test_missing_font_metrics_use_legacy_aspect_fallback() -> None:
+    assert converter.calculate_character_aspect_ratio(None, 19) == 0.5
+
+
+@pytest.mark.parametrize("source_size", [(300, 100), (100, 300)])
+def test_font_aspect_ratio_preserves_portrait_and_landscape_proportions(source_size) -> None:
+    aspect = converter.calculate_character_aspect_ratio(10, 19)
+    columns, rows = converter.calculate_output_dimensions(*source_size, 80, aspect)
+    source_display_ratio = source_size[0] / source_size[1]
+    rendered_ratio = columns * 10 / (rows * 19)
+    assert abs(rendered_ratio - source_display_ratio) < 0.02
+
+
 @pytest.mark.parametrize("width", [0, -1, 1.5, True])
 def test_calculate_output_dimensions_rejects_invalid_width(width) -> None:
     with pytest.raises(ValueError, match="positive integer"):
@@ -216,6 +268,29 @@ def test_color_cells_preserve_rgb(image_factory, rgb, expected) -> None:
         for row in cells
         for cell in row
     )
+
+
+def test_existing_converter_positional_api_remains_compatible(image_factory) -> None:
+    path = image_factory("api-compat.png", (80, 120, 200), image_format="PNG")
+    legacy_cells = converter.convert_to_cells(
+        path, 8, converter.DEFAULT_CHARSET, 0.5, 1.0, 1.0, 1.0, False, 1.0
+    )
+    default_cells = converter.convert_to_cells(path, output_width=8)
+    legacy_ascii = converter.convert_to_ascii(path, 8, converter.DEFAULT_CHARSET, 0.5)
+    default_ascii = converter.convert_to_ascii(path, output_width=8)
+    assert legacy_cells == default_cells
+    assert legacy_ascii == default_ascii
+
+
+def test_converter_can_use_calibrated_glyphs_without_changing_rgb(image_factory) -> None:
+    path = image_factory("calibrated-color.png", (30, 150, 220), image_format="PNG")
+    coverage = dict(zip(converter.DEFAULT_CHARSET, (0.8, 0.7, 0.5, 0.3, 0.2, 0.1, 0.06, 0.03, 0.01, 0.0)))
+    cells = converter.convert_to_cells(
+        path, output_width=8, glyph_coverage=coverage
+    )
+    assert {(cell.red, cell.green, cell.blue) for row in cells for cell in row} == {
+        (30, 150, 220)
+    }
 
 
 @pytest.mark.parametrize(

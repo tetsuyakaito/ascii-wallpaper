@@ -11,12 +11,14 @@ import math
 import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, Sequence
+from typing import Literal, Mapping, Sequence
 
 from PIL import Image, UnidentifiedImageError
 
 
 DEFAULT_CHARSET = "@#%*+=-:. "
+DEFAULT_CHAR_ASPECT_RATIO = 0.5
+GLYPH_DENSITY_TOLERANCE = 0.005
 ColorMode = Literal["monochrome", "truecolor", "256color"]
 
 
@@ -108,7 +110,7 @@ def calculate_output_dimensions(
     original_width: int,
     original_height: int,
     output_width: int,
-    char_aspect_ratio: float = 0.5,
+    char_aspect_ratio: float = DEFAULT_CHAR_ASPECT_RATIO,
 ) -> tuple[int, int]:
     """Return ASCII columns and rows while correcting for character cell shape.
 
@@ -135,7 +137,7 @@ def calculate_output_dimensions(
 def resize_image(
     image: Image.Image,
     output_width: int,
-    char_aspect_ratio: float = 0.5,
+    char_aspect_ratio: float = DEFAULT_CHAR_ASPECT_RATIO,
 ) -> Image.Image:
     """Resize an image to its ASCII grid size using high-quality Lanczos sampling."""
     width, height = calculate_output_dimensions(
@@ -167,6 +169,96 @@ def map_brightness_to_character(
     """
     _validate_charset(charset)
     return charset[_brightness_to_palette_index(brightness, len(charset))]
+
+
+def _calibrated_glyph_levels(
+    charset: str,
+    glyph_coverage: Mapping[str, float],
+    density_tolerance: float = GLYPH_DENSITY_TOLERANCE,
+) -> list[tuple[str, float]]:
+    """Validate and return unique glyphs ordered from densest to lightest.
+
+    Near-identical coverages are represented by the earliest glyph in the
+    supplied charset, making calibration deterministic across runs.
+    """
+    _validate_charset(charset)
+    if not isinstance(glyph_coverage, Mapping):
+        raise ValueError("Glyph coverage must map each charset character to a value.")
+    if (
+        not isinstance(density_tolerance, (int, float))
+        or isinstance(density_tolerance, bool)
+        or not math.isfinite(density_tolerance)
+        or density_tolerance < 0
+    ):
+        raise ValueError("Density tolerance must be finite and nonnegative.")
+    for character in charset:
+        if character not in glyph_coverage:
+            raise ValueError(f"Glyph coverage is missing character {character!r}.")
+        density = glyph_coverage[character]
+        if (
+            not isinstance(density, (int, float))
+            or isinstance(density, bool)
+            or not math.isfinite(density)
+            or not 0 <= density <= 1
+        ):
+            raise ValueError("Glyph coverage values must be finite numbers from 0 to 1.")
+
+    ordered = sorted(
+        ((character, float(glyph_coverage[character])) for character in charset),
+        key=lambda item: (-item[1], charset.index(item[0])),
+    )
+    groups: list[list[tuple[str, float]]] = []
+    for item in ordered:
+        if not groups or groups[-1][0][1] - item[1] > density_tolerance:
+            groups.append([item])
+        else:
+            groups[-1].append(item)
+    levels = [
+        min(group, key=lambda item: charset.index(item[0])) for group in groups
+    ]
+    return sorted(levels, key=lambda item: -item[1])
+
+
+def map_brightness_to_calibrated_character(
+    brightness: float,
+    charset: str,
+    glyph_coverage: Mapping[str, float],
+    density_tolerance: float = GLYPH_DENSITY_TOLERANCE,
+) -> str:
+    """Choose the glyph whose measured ink coverage best matches brightness.
+
+    Dark input targets the densest measured glyph; bright input targets the
+    lightest. Legacy callers can continue using ``map_brightness_to_character``.
+    """
+    if math.isnan(brightness):
+        raise ValueError("Brightness must be a number, not NaN.")
+    levels = _calibrated_glyph_levels(charset, glyph_coverage, density_tolerance)
+    return _map_brightness_to_glyph_levels(brightness, levels)
+
+
+def _map_brightness_to_glyph_levels(
+    brightness: float, levels: Sequence[tuple[str, float]]
+) -> str:
+    if math.isnan(brightness):
+        raise ValueError("Brightness must be a number, not NaN.")
+    brightness = min(255.0, max(0.0, brightness))
+    densest, lightest = levels[0][1], levels[-1][1]
+    target = densest + (lightest - densest) * (brightness / 255.0)
+    return min(levels, key=lambda item: abs(item[1] - target))[0]
+
+
+def calculate_character_aspect_ratio(
+    cell_width: float | None,
+    cell_height: float | None,
+    fallback: float = DEFAULT_CHAR_ASPECT_RATIO,
+) -> float:
+    """Derive width/height from font cell metrics, or use the legacy fallback."""
+    _validate_positive_finite(fallback, "Fallback character aspect ratio")
+    if cell_width is None or cell_height is None:
+        return fallback
+    _validate_positive_finite(cell_width, "Font cell width")
+    _validate_positive_finite(cell_height, "Font cell height")
+    return cell_width / cell_height
 
 
 def _brightness_to_palette_index(brightness: float, palette_size: int) -> int:
@@ -234,6 +326,7 @@ def adjust_rgb_color(
 def apply_floyd_steinberg_dithering(
     luminance_matrix: Sequence[Sequence[float]],
     charset: str = DEFAULT_CHARSET,
+    glyph_coverage: Mapping[str, float] | None = None,
 ) -> list[str]:
     """Quantize luminance while diffusing each pixel's error to later pixels.
 
@@ -256,15 +349,31 @@ def apply_floyd_steinberg_dithering(
 
     height = len(work)
     palette_size = len(charset)
+    calibrated_levels = (
+        _calibrated_glyph_levels(charset, glyph_coverage)
+        if glyph_coverage is not None
+        else None
+    )
     rows: list[str] = []
     for y in range(height):
         output_row: list[str] = []
         for x in range(width):
             old_value = min(255.0, max(0.0, work[y][x]))
-            palette_index = _brightness_to_palette_index(old_value, palette_size)
-            output_row.append(charset[palette_index])
-
-            quantized_value = palette_index * 255.0 / (palette_size - 1)
+            if calibrated_levels is None:
+                palette_index = _brightness_to_palette_index(old_value, palette_size)
+                output_row.append(charset[palette_index])
+                quantized_value = palette_index * 255.0 / (palette_size - 1)
+            else:
+                densest, lightest = calibrated_levels[0][1], calibrated_levels[-1][1]
+                if densest == lightest:
+                    character, quantized_value = calibrated_levels[0][0], old_value
+                else:
+                    character = _map_brightness_to_glyph_levels(old_value, calibrated_levels)
+                    density = next(
+                        value for glyph, value in calibrated_levels if glyph == character
+                    )
+                    quantized_value = 255.0 * (densest - density) / (densest - lightest)
+                output_row.append(character)
             error = old_value - quantized_value
             for neighbor_x, neighbor_y, weight in (
                 (x + 1, y, 7 / 16),
@@ -287,14 +396,33 @@ def _prepare_ascii_grid(
     contrast: float,
     gamma: float,
     dither: bool,
+    glyph_coverage: Mapping[str, float] | None,
 ) -> tuple[Image.Image, list[str]]:
     """Load and resize an image, then calculate its adjusted glyph grid."""
+    return _prepare_ascii_image(
+        load_image(image_path), output_width, charset, char_aspect_ratio,
+        brightness, contrast, gamma, dither, glyph_coverage,
+    )
+
+
+def _prepare_ascii_image(
+    source_image: Image.Image,
+    output_width: int,
+    charset: str,
+    char_aspect_ratio: float,
+    brightness: float,
+    contrast: float,
+    gamma: float,
+    dither: bool,
+    glyph_coverage: Mapping[str, float] | None,
+) -> tuple[Image.Image, list[str]]:
+    """Resize an already-decoded image and calculate its adjusted glyph grid."""
     _validate_charset(charset)
     _validate_adjustment(brightness, "Brightness")
     _validate_adjustment(contrast, "Contrast")
     _validate_positive_finite(gamma, "Gamma")
 
-    image = resize_image(load_image(image_path), output_width, char_aspect_ratio)
+    image = resize_image(source_image, output_width, char_aspect_ratio)
     pixels = image.load()
     luminance_matrix: list[list[float]] = []
     for y in range(image.height):
@@ -307,7 +435,18 @@ def _prepare_ascii_grid(
         luminance_matrix.append(luminance_row)
 
     if dither:
-        glyph_rows = apply_floyd_steinberg_dithering(luminance_matrix, charset)
+        glyph_rows = apply_floyd_steinberg_dithering(
+            luminance_matrix, charset, glyph_coverage
+        )
+    elif glyph_coverage is not None:
+        calibrated_levels = _calibrated_glyph_levels(charset, glyph_coverage)
+        glyph_rows = [
+            "".join(
+                _map_brightness_to_glyph_levels(value, calibrated_levels)
+                for value in row
+            )
+            for row in luminance_matrix
+        ]
     else:
         glyph_rows = [
             "".join(map_brightness_to_character(value, charset) for value in row)
@@ -320,12 +459,13 @@ def convert_to_cells(
     image_path: str | Path,
     output_width: int = 100,
     charset: str = DEFAULT_CHARSET,
-    char_aspect_ratio: float = 0.5,
+    char_aspect_ratio: float = DEFAULT_CHAR_ASPECT_RATIO,
     brightness: float = 1.0,
     contrast: float = 1.0,
     gamma: float = 1.0,
     dither: bool = False,
     saturation: float = 1.0,
+    glyph_coverage: Mapping[str, float] | None = None,
 ) -> list[list[RenderedCell]]:
     """Convert an image into glyph and RGB cells without terminal escapes.
 
@@ -343,6 +483,7 @@ def convert_to_cells(
         contrast,
         gamma,
         dither,
+        glyph_coverage,
     )
 
     pixels = image.load()
@@ -358,15 +499,49 @@ def convert_to_cells(
     return cell_rows
 
 
-def convert_to_ascii(
-    image_path: str | Path,
+def convert_image_to_cells(
+    image: Image.Image,
     output_width: int = 100,
     charset: str = DEFAULT_CHARSET,
-    char_aspect_ratio: float = 0.5,
+    char_aspect_ratio: float = DEFAULT_CHAR_ASPECT_RATIO,
     brightness: float = 1.0,
     contrast: float = 1.0,
     gamma: float = 1.0,
     dither: bool = False,
+    saturation: float = 1.0,
+    glyph_coverage: Mapping[str, float] | None = None,
+) -> list[list[RenderedCell]]:
+    """Convert an in-memory Pillow frame using the same pipeline as file input."""
+    if not isinstance(image, Image.Image):
+        raise ValueError("Expected a Pillow Image for in-memory conversion.")
+    _validate_adjustment(saturation, "Saturation")
+    resized, glyph_rows = _prepare_ascii_image(
+        image, output_width, charset, char_aspect_ratio, brightness, contrast,
+        gamma, dither, glyph_coverage,
+    )
+    pixels = resized.load()
+    cells: list[list[RenderedCell]] = []
+    for y, glyph_row in enumerate(glyph_rows):
+        row = []
+        for x, character in enumerate(glyph_row):
+            rgb = adjust_rgb_color(
+                pixels[x, y], saturation, brightness, contrast, gamma
+            )
+            row.append(RenderedCell(character, *rgb))
+        cells.append(row)
+    return cells
+
+
+def convert_to_ascii(
+    image_path: str | Path,
+    output_width: int = 100,
+    charset: str = DEFAULT_CHARSET,
+    char_aspect_ratio: float = DEFAULT_CHAR_ASPECT_RATIO,
+    brightness: float = 1.0,
+    contrast: float = 1.0,
+    gamma: float = 1.0,
+    dither: bool = False,
+    glyph_coverage: Mapping[str, float] | None = None,
 ) -> str:
     """Convert a still image into an ASCII string without printing or saving it.
 
@@ -386,6 +561,7 @@ def convert_to_ascii(
         contrast,
         gamma,
         dither,
+        glyph_coverage,
     )
     return "\n".join(rows)
 

@@ -1,0 +1,786 @@
+# ASCII Wallpaper Engine --- Agent Handover & Project Safety Brief
+
+**Prepared:** 13 December 2026\
+**Purpose:** Give a new AI coding agent enough context to understand the
+project, inspect it safely, and continue development without damaging
+working code.\
+**Project path reported by the user:** `~/ascii-wallpaper`\
+**Platform:** Arch Linux\
+**Primary language:** Python\
+**Known libraries:** Pillow, Pygame, pytest\
+**Audio:** Explicitly out of scope. The user does NOT want audio
+support, and audio has NOT been implemented.
+
+------------------------------------------------------------------------
+
+## 0. Critical instructions for the next agent
+
+Read this document completely before doing anything.
+
+### The user's most important requirements
+
+1.  **Do not break, overwrite, refactor, or "clean up" working code just
+    because you think it can be improved.**
+2.  Start with a read-only inspection of the repository.
+3.  Do not assume that planned work was implemented. Verify the actual
+    files and code.
+4.  Do not modify any source files, configuration, dependencies, tests,
+    generated output, or Git state until the user explicitly asks for
+    implementation or approves a proposed change.
+5.  Never run destructive commands such as `git reset --hard`,
+    `git clean -fd`, mass deletion, or broad automated rewrites.
+6.  Do not overwrite user-generated previews, sample files, reports, or
+    uncommitted work.
+7.  Preserve existing public APIs and CLI behaviour unless a change is
+    explicitly approved.
+8.  Keep image mode working while adding any new capability.
+9.  Do not add audio. Do not install audio libraries. Do not add audio
+    playback, audio synchronisation, audio controls, or audio-related
+    tests.
+10. Do not claim a feature works unless it has been run and verified in
+    the current repository/environment.
+11. Do not claim visual improvement without inspecting actual
+    before/after rendered output.
+12. Do not claim real-time performance without end-to-end measurements.
+13. Explain proposed changes before applying them. Prefer small,
+    isolated, reversible changes.
+
+### Safe first response expected from the agent
+
+The first task is to establish the repository's actual state, not to
+start coding.
+
+The agent should: - Confirm the project directory. - Inspect
+`git status` if the project is a Git repository. Do not change Git
+state. - List the project tree. - Read README and project documentation
+if present. - Read the relevant source modules and tests. - Identify
+current dependencies and Python environment. - Identify untracked and
+modified files. - Report which planned features are actually present. -
+Report any mismatch between this handover and the repository. - Stop and
+ask before changing anything.
+
+Suggested read-only commands:
+
+``` bash
+cd ~/ascii-wallpaper
+pwd
+git status --short --branch 2>/dev/null || true
+find . -maxdepth 3 -type f -not -path './.git/*' | sort
+python --version
+python -m pip list
+```
+
+These commands are for inspection. Do not run installation or update
+commands during the initial audit.
+
+------------------------------------------------------------------------
+
+## 1. Project vision
+
+The project is a Python-based **ASCII Wallpaper Engine for Linux**.
+
+It converts normal images and, in the planned video mode, video frames
+into coloured ASCII artwork. The long-term goal is a visually attractive
+live desktop wallpaper, not merely terminal ASCII output.
+
+The desired output should: - Preserve the subject and composition of the
+source. - Keep the image immediately recognisable. - Represent
+brightness using well-calibrated glyph density. - Preserve colour and
+contrast as faithfully as possible. - Respect the real aspect ratio of
+the selected font and cells. - Render smoothly at a practical frame
+rate. - Avoid unnecessary CPU/RAM work. - Support subtle artificial
+motion for static images only. - Preserve natural source motion for
+videos without adding artificial effects. - Eventually integrate with
+the user's Linux desktop/compositor.
+
+### Core visual principle
+
+**Recognisability and fidelity are more important than adding effects or
+chasing a headline FPS number.**
+
+For static images, the desired result is similar to a living photograph:
+important details remain stable while selected low-salience regions move
+subtly.
+
+For video, the video itself already contains motion. The ASCII engine
+should reproduce that motion frame by frame. Do not apply the
+static-image animation engine to video.
+
+------------------------------------------------------------------------
+
+## 2. User's design decisions
+
+These are explicit project decisions, not optional suggestions:
+
+### Two separate pipelines
+
+**Static image mode:**
+
+``` text
+Image file
+   |
+   v
+Image conversion to ASCII cells (once)
+   |
+   v
+Static-image AnimationEngine
+   |
+   v
+Shared renderer
+```
+
+**Video mode:**
+
+``` text
+Video file
+   |
+   v
+Incremental video frame decoding
+   |
+   v
+Convert each decoded frame to ASCII cells
+   |
+   v
+Shared renderer
+```
+
+Video mode must NOT call `AnimationEngine`. No waves, shimmer,
+particles, light sweeps, glyph perturbations, or other artificial motion
+should be added to video frames.
+
+### Audio is explicitly excluded
+
+The user has stated: - They do not want audio. - Audio has not been
+implemented. - Do not implement it. - Do not include audio in the
+roadmap, architecture, CLI, dependency list, tests, or future
+suggestions unless the user changes this decision.
+
+The video feature is **silent video playback**. Video decoding and frame
+presentation only.
+
+### No premature GUI
+
+The current goal is to build and validate the engine. A settings GUI is
+not the current priority. A simple Pygame preview window is acceptable
+because it is the rendering output, not a full settings interface.
+
+### Keep modules separate
+
+Do not tightly couple: - Image conversion - Static-image animation -
+Video decoding - Video playback scheduling - Rendering - Desktop
+wallpaper integration
+
+------------------------------------------------------------------------
+
+## 3. Development history and reported implementation
+
+The project was developed incrementally. The following is the history
+reported in the conversation. It is not a substitute for inspecting the
+current repository.
+
+### Stage A --- `converter.py`: image-to-ASCII conversion
+
+The first core module was `converter.py`, using Pillow.
+
+Reported functionality: - Image loading. - Grayscale conversion. -
+Luminance calculation. - Image resizing. - Character aspect-ratio
+correction. - Brightness, contrast and gamma adjustments. -
+Brightness-to-character mapping. - ASCII output generation. - Saving
+output.
+
+Luminance formula:
+
+\[ Y = 0.299R + 0.587G + 0.114B \]
+
+The original default charset was reported as:
+
+``` python
+DEFAULT_CHARSET = "@#%*+=-:. "
+```
+
+The original mapping assumes a dense-to-light glyph order. A later
+visual audit found this assumption is not valid for the actual preview
+font; see Section 6.
+
+### Stage B --- colour conversion and structured cells
+
+The converter was later extended to support: - Monochrome. - 24-bit RGB
+true colour. - xterm 256-colour mode.
+
+The project reportedly has two important interfaces:
+
+-   `convert_to_ascii()` --- plain text glyph output.
+-   `convert_to_cells()` --- structured cell output containing glyph and
+    RGB information.
+
+The structured cell interface is important for the renderer and
+animation engine because plain strings lose colour and cell metadata.
+
+Do not change the data structure or public API until the current
+implementation and callers have been inspected.
+
+### Stage C --- converter tests and benchmark
+
+Reported files: - `tests/test_converter.py` -
+`benchmarks/benchmark_converter.py`
+
+The benchmark was designed to cover several image sizes, including
+320×240, 1280×720, 1920×1080, 2560×1440 and 3840×2160, and different
+ASCII widths.
+
+Previously reported measurements at 3840×2160 and width 240:
+
+  Operation                      Reported median
+  ---------------------------- -----------------
+  Image loading                          26.5 ms
+  Resizing                               45.0 ms
+  Grayscale                               1.8 ms
+  Character mapping                      12.8 ms
+  Colour cell conversion                134.3 ms
+  Full monochrome conversion             92.3 ms
+  Full colour conversion                135.7 ms
+
+These are historical measurements from the user's environment and are
+not guaranteed to reproduce.
+
+### Stage D --- `animation.py`: static image animation
+
+Reported functionality: - Wave effect. - Shimmer effect. - Particle
+effect. - Light sweep. - Animation strength maps. - Protected regions. -
+Deterministic frame generation based on timestamps. - Reuse of unchanged
+cells.
+
+The intended model is to convert a static image once, preserve a base
+cell representation, and generate altered frames without re-running the
+complete image converter every frame.
+
+Reported supporting files: - `tests/test_animation.py` -
+`demo_animation.py` - `benchmarks/benchmark_animation.py`
+
+A historical benchmark on a 120×60 grid reported approximately: - Median
+frame generation: 24.35 ms. - Average frame generation: 24.51 ms. -
+Observed generation rate: about 41 FPS.
+
+This was animation generation only, not full Pygame rendering or desktop
+wallpaper performance.
+
+### Stage E --- `renderer.py` and `preview.py`: real-time preview
+
+Reported implementation: - `renderer.py` - `preview.py` -
+`tests/test_renderer.py` - `benchmarks/benchmark_renderer.py`
+
+The renderer was described as consuming cell frames through a small
+frame interface, independent of the converter and animation modules.
+
+Reported features: - Pygame rendering. - RGB and xterm 256-colour
+modes. - Background colour. - Bounded LRU glyph cache. - Window
+resizing. - Fullscreen. - Escape-to-close. - Optional performance
+overlay. - Monotonic frame scheduling. - Generation-time and
+rendering-time measurements. - Actual FPS and missed-frame tracking.
+
+Reported preview usage:
+
+``` bash
+python preview.py samples/img1.jpg
+```
+
+Reported options: - `--width` - `--fps` - `--fullscreen` -
+`--font-size` - `--color-mode` - `--resolution` - Background colour
+option
+
+Exact option names and current behaviour must be checked in the actual
+CLI help output and source.
+
+### Stage F --- tests
+
+A later implementation report stated:
+
+``` text
+pytest -q
+113 passed
+```
+
+Treat this as a historical reported result. Re-run the tests only after
+read-only inspection and only when it is safe to do so. Do not install
+or upgrade packages without permission.
+
+------------------------------------------------------------------------
+
+## 4. Current known repository structure (reported, verify)
+
+The following files/directories have been mentioned:
+
+``` text
+ascii-wallpaper/
+├── converter.py
+├── animation.py
+├── renderer.py
+├── preview.py
+├── demo_animation.py
+├── tests/
+│   ├── test_converter.py
+│   ├── test_animation.py
+│   └── test_renderer.py
+├── benchmarks/
+│   ├── benchmark_converter.py
+│   ├── benchmark_animation.py
+│   └── benchmark_renderer.py
+├── samples/
+│   ├── img1.jpg
+│   └── img2.jpg
+└── output/
+    └── animation_preview.gif   # reported historical generated output
+```
+
+Other directories/files may exist. Do not create or delete anything just
+to match this example tree.
+
+A visual audit report was requested at:
+
+``` text
+docs/visual_quality_audit.md
+```
+
+A Phase 1 visual-regression output directory was proposed:
+
+``` text
+output/visual_phase1/
+```
+
+The existence of either must be verified. The audit report itself was
+pasted into the conversation, but that does not prove the report file
+exists in the repository.
+
+------------------------------------------------------------------------
+
+## 5. Historical performance measurements
+
+### Animation generation benchmark
+
+A historical benchmark used a 120×60 grid: - Median around 24.35 ms. -
+Average around 24.51 ms. - About 41 FPS for generation alone.
+
+### Real-time Pygame preview benchmark
+
+A later audit measured two sample images at a target of 30 FPS:
+
+  -------------------------------------------------------------------------------
+  Sample                 Grid   Generation    Rendering Achieved FPS      Dropped
+                                       avg          avg                    frames
+  -------------- ------------ ------------ ------------ ------------ ------------
+  Dog                   80×40     10.45 ms     14.21 ms         29.9            1
+  (`img1.jpg`)                                                       
+
+  Cat                   80×87     22.83 ms     28.96 ms         15.0           36
+  (`img2.jpg`)                                                       
+  -------------------------------------------------------------------------------
+
+The cat's measured generation plus rendering time was approximately
+51.79 ms, above the 33.33 ms budget for 30 FPS.
+
+### Larger animation grids
+
+Another benchmark report stated: - 120×60: \~19 ms. - 160×90: \~36 ms. -
+240×135: \~85 ms.
+
+These were generation measurements using animation effects and excluded
+rendering. Do not conflate them with video conversion performance.
+
+### Important interpretation
+
+The performance problem is real, especially for larger grids and
+portrait samples. However: - Do not assume the same timings on a
+different machine. - Do not assume video performance from animation
+benchmarks. - Measure decoding, conversion and rendering separately for
+video. - Measure the complete pipeline and dropped frames before
+claiming playback FPS.
+
+------------------------------------------------------------------------
+
+## 6. Visual-quality audit findings
+
+The user was dissatisfied with the visual output, so a read-only audit
+was performed using two checked-in sample images.
+
+### Audit method
+
+The reported audit: - Ran `preview.py` on `samples/img1.jpg` and
+`samples/img2.jpg` at width 80 and target 30 FPS. - Observed continuous
+previews for about three seconds. - Generated real Pygame cell renders
+at animation times 0 and 4 seconds. - Generated 24-frame GIF previews. -
+Compared contact sheets with original images. - Compared dithering
+off/on for the dog sample. - Measured RGB values, grid dimensions, glyph
+changes and rendered glyph coverage. - Used
+`/usr/share/fonts/TTF/DejaVuSansMono.ttf` at 16 px. - Reported that the
+display environment changed the requested 1280×720 window to 1222×1456,
+so window/FPS measurements were environment-dependent.
+
+### Summary
+
+Both subjects remained recognisable: - Dog at 80×40 cells. - Cat at
+80×87 cells.
+
+The strongest demonstrated visual defect was the default charset density
+ordering.
+
+### Finding 1 --- Glyph density order is wrong for the actual font
+
+Measured ink coverage for DejaVu Sans Mono 16 px:
+
+  ---------------------------------------------------------------------------------
+  Glyph         `@`    `#`    `%`    `*`    `+`    `=`    `-`    `:`    `.`   space
+  ---------- ------ ------ ------ ------ ------ ------ ------ ------ ------ -------
+  Coverage     .511   .337   .374   .189   .111   .095   .026   .063   .032    .000
+
+  ---------------------------------------------------------------------------------
+
+The sequence is not monotonic. For example: - `%` is denser than `#`. -
+`:` is denser than `-` and `.`.
+
+The converter currently assumes a monotonic density sequence and uses
+evenly spaced character-index intervals. This causes inconsistent tonal
+transitions.
+
+**Proposed correction, not confirmed implemented:** measure actual glyph
+coverage using the selected font and rasterisation configuration, order
+glyphs by measured coverage, and map brightness to measured density. Do
+not hardcode the measured numbers as universal values.
+
+### Finding 2 --- Black glyphs on black background
+
+For the cat sample: - 6,960 cells total. - 4,038 mapped to `@`. - 3,516
+cells were exact RGB black `(0, 0, 0)`.
+
+The renderer background was black, so these glyphs were invisible but
+still rendered.
+
+**Proposed correction, not confirmed implemented:** skip drawing when
+foreground equals background, without removing or altering the
+underlying cell data. Test RGB and 256-colour modes and non-black
+backgrounds.
+
+### Finding 3 --- Font aspect ratio
+
+Converter assumption: 0.5 character width/height ratio.
+
+Measured DejaVu Sans Mono font cell: 10×19 px, ratio approximately
+0.526.
+
+**Proposed correction, not confirmed implemented:** derive cell aspect
+ratio from font metrics when available, without making `converter.py`
+depend on Pygame. Preserve a fallback for contexts without font metrics.
+
+### Finding 4 --- Portrait preview scale
+
+The 80×87 cat grid was fitted into a 1280×720 requested preview,
+resulting in cells approximately 4×8 pixels. Fine facial features became
+small.
+
+**Proposed correction:** choose ASCII width and font size together, and
+evaluate at intended display dimensions. Do not distort the image merely
+to fill the window.
+
+### Finding 5 --- Colour accuracy caveat
+
+The audit reported exact cell RGB matches with the resized source
+pixels: - Dog: 0 mismatches across 3,200 cells. - Cat: 0 mismatches
+across 6,960 cells.
+
+However, exact RGB values in cell data do not guarantee perceptual
+colour fidelity in the final raster. Glyph coverage and background
+colour affect the area-averaged visible result.
+
+**Proposed correction:** validate actual rendered pixels, not just cell
+RGB values.
+
+### Finding 6 --- Static animation changes too many glyphs
+
+Between time 0 and 4 seconds: - Dog: 1,700/3,200 glyphs changed (53%). -
+Cat: 3,154/6,960 glyphs changed (45%).
+
+The subjects remained recognisable, but too much texture changed for a
+subtle living-image effect.
+
+The preview reportedly used global animation strength 0.75 and did not
+supply a subject-aware strength map or protected regions.
+
+**Proposed correction:** protect high-salience areas and concentrate
+motion in background/low-salience regions. Do not hardcode one rectangle
+for every image. A later editable mask or subject-aware method may be
+appropriate.
+
+### Finding 7 --- Test coverage gap
+
+Existing tests reportedly cover formulas, mapping endpoints, colour,
+deterministic animation and renderer behaviour with a fake Pygame
+backend. They do not necessarily test: - Actual font glyph-density
+monotonicity. - Whether sample renders resemble the source. - Subject
+protection in the live preview. - Full visual regression.
+
+Tests passing does not prove the artwork looks good.
+
+------------------------------------------------------------------------
+
+## 7. Proposed visual-quality Phase 1 (implementation status unknown)
+
+A detailed Codex task was prepared, but there is no confirmed report
+that it has been implemented.
+
+Scope: 1. Font-calibrated glyph density. 2. Skip drawing glyphs whose
+foreground colour matches the background. 3. Font-derived character
+aspect ratio. 4. Preserve converter API compatibility. 5. Add tests for
+calibration, mapping, duplicates, caching, background matching and
+aspect ratios. 6. Generate real before/after renders for `img1.jpg` and
+`img2.jpg`. 7. Save visual regression outputs under
+`output/visual_phase1/`. 8. Update `docs/visual_quality_audit.md` with
+actual implementation results.
+
+Do not assume this phase is complete. Inspect the source and Git status.
+
+------------------------------------------------------------------------
+
+## 8. Video support --- planned, not confirmed implemented
+
+The user asked to make the existing engine work with video, then
+clarified that video needs no artificial animation because it is already
+animated.
+
+### Correct video pipeline
+
+``` text
+Video file
+   |
+   v
+Incremental video decoder
+   |
+   v
+Decoded source frame + timestamp
+   |
+   v
+Resize and ASCII conversion for that frame
+   |
+   v
+Existing shared renderer
+```
+
+Do not use `AnimationEngine` in video mode.
+
+### Proposed modules
+
+`video_source.py`: - Open video. - Extract metadata: width, height, FPS,
+duration. - Decode frames incrementally. - Preserve frame timestamps. -
+Convert decoded frames into Pillow images or compatible input. - Release
+decoder resources cleanly. - Handle unsupported/corrupt media
+gracefully.
+
+`video_playback.py`: - Consume decoded frames. - Convert each frame
+using the existing converter. - Schedule display using source timestamps
+and a monotonic clock. - Handle variable frame rates when timestamps are
+available. - Support pause, resume, restart and looping. - Avoid
+unbounded buffering. - Drop obsolete frames when processing falls behind
+instead of accumulating latency. - Keep playback scheduling separate
+from renderer implementation.
+
+### Video formats
+
+The target is common formats such as MP4, MKV and WebM, depending on the
+chosen maintained decoder and installed codecs. Do not promise universal
+format support before testing.
+
+### CLI target
+
+Keep current image invocation working:
+
+``` bash
+python preview.py samples/img1.jpg
+```
+
+Add video invocation:
+
+``` bash
+python preview.py samples/video.mp4
+```
+
+Potential video options include: - ASCII width/resolution. -
+Fullscreen. - Font size. - Colour mode. - Looping. - Playback speed. -
+Muting is NOT needed because there is no audio feature; do not add it.
+
+### Video performance requirements
+
+Measure: - Decode time. - ASCII conversion time. - Rendering time. -
+Total frame processing time. - Achieved FPS. - Dropped frames. - Memory
+use. - Playback latency.
+
+Never load an entire video into RAM. Keep queues bounded. When
+conversion is too slow, deliberately discard stale frames rather than
+letting playback lag further and further behind.
+
+### Video test requirements
+
+Use generated synthetic video fixtures where possible. Tests should
+cover: - Metadata. - Frame decoding. - Timestamp handling. - Variable
+frame rate behaviour where supported. - Playback scheduling. -
+Pause/resume. - Restart and loop. - Frame dropping. - Decoder cleanup. -
+Corrupted/unsupported inputs. - Existing image mode remains unaffected.
+
+No audio tests.
+
+### Dependency selection
+
+Do not blindly add a dependency. First inspect the installed packages
+and system tools. Propose a maintained decoder based on compatibility
+with Arch Linux, Python, Pillow and the project's needs. Explain
+trade-offs and ask before installing packages or changing dependency
+files.
+
+------------------------------------------------------------------------
+
+## 9. Static-image animation requirements
+
+Static image animation remains separate from video.
+
+Desired behaviour: - Subject should remain stable and recognisable. -
+Eyes and fine facial details should be protected. - Silhouette and
+important contours should not ripple. - Background may have stronger
+movement. - Hair/clothing may have restrained motion where
+appropriate. - Particles and light sweeps should be subtle. - The same
+timestamp should produce the same frame if deterministic behaviour is
+part of the current API.
+
+Do not hardcode sample-specific protection rectangles as a universal
+solution.
+
+A future editable motion mask could let the user choose which areas
+move. Automatic subject detection is a separate enhancement and should
+not become a mandatory dependency for the first working version.
+
+------------------------------------------------------------------------
+
+## 10. Linux desktop integration --- later phase
+
+The eventual goal is a live wallpaper, not just a preview window.
+
+However, desktop integration has not been confirmed implemented.
+
+Before implementing it: - Ask which desktop environment/compositor is
+the current target. - Do not assume Niri based only on historical
+usage. - Research the actual compositor's supported wallpaper/window
+mechanisms. - Keep wallpaper lifecycle management separate from
+image/video conversion. - Ensure fullscreen/window placement does not
+break the preview renderer. - Test start, stop, restart, monitor changes
+and resource cleanup.
+
+Do not start this phase before the preview engine is stable.
+
+------------------------------------------------------------------------
+
+## 11. Recommended order of work
+
+This is a recommended sequence, not a claim that these tasks are already
+done.
+
+1.  **Read-only repository audit.** Establish the real state, modified
+    files, dependencies and test status.
+2.  **Verify visual Phase 1 status.** If incomplete, present a small
+    implementation plan and wait for approval.
+3.  **Validate image visual quality.** Inspect actual before/after
+    renders and font calibration.
+4.  **Improve static-image animation.** Add subject-aware protection
+    only after the conversion output is trustworthy.
+5.  **Implement silent video decoding and playback.** Do not use
+    `AnimationEngine`.
+6.  **Benchmark the complete video pipeline.** Include decoding,
+    conversion and rendering.
+7.  **Optimise measured bottlenecks.** Avoid premature rewrites or
+    switching renderer technology without evidence.
+8.  **Integrate with the target Linux compositor.**
+9.  **Build a settings interface only when the core engine is
+    reliable.**
+
+Audio is not a stage in this roadmap.
+
+------------------------------------------------------------------------
+
+## 12. Change-control protocol for future agents
+
+Before any code change, provide the user with:
+
+1.  What is currently implemented.
+2.  What is missing or defective.
+3.  Which exact files would change.
+4.  Why each file needs to change.
+5.  Whether public APIs or CLI behaviour are affected.
+6.  Dependencies required and why.
+7.  Tests to be added or run.
+8.  How to reverse the change.
+
+Prefer one small phase at a time. Do not combine visual redesign, video
+decoding, renderer optimisation and desktop integration into one giant
+patch.
+
+After an approved change: - Show the changed file list. - Summarise
+behaviour changes. - Run targeted tests, then the full test suite if
+appropriate. - Report actual test output. - Generate visual regression
+evidence when visuals change. - Benchmark the full relevant pipeline. -
+Clearly state what was not tested. - Do not overwrite unrelated user
+changes.
+
+If the working tree contains modifications or untracked files, preserve
+them. Do not reset, stash, discard or overwrite them without explicit
+permission.
+
+------------------------------------------------------------------------
+
+## 13. Current facts versus unknowns
+
+### Reported historical facts
+
+-   Project is Python-based and located at `~/ascii-wallpaper`.
+-   Converter, animation engine, Pygame renderer and preview CLI were
+    implemented.
+-   A report stated 113 tests passed.
+-   Dog and cat sample images were used for visual audit.
+-   The visual audit identified font-density, black-on-black, portrait
+    geometry, subject-motion and performance issues.
+-   Video support was requested and its architecture was specified.
+-   User explicitly rejected audio support.
+
+### Must be verified in the actual repository
+
+-   Whether Phase 1 glyph calibration has been implemented.
+-   Whether font-based aspect ratio is implemented.
+-   Whether black-on-black drawing is skipped.
+-   Whether the visual regression directory and audit report exist.
+-   Whether the test count is still 113 or has changed.
+-   Whether any video modules have been created.
+-   Which video decoder, if any, has been selected.
+-   Whether current CLI options differ from the historical report.
+-   Whether the user has made uncommitted changes.
+-   Which desktop environment/compositor is the current target.
+
+### Never assume
+
+-   Do not assume the last reported test count is current.
+-   Do not assume a proposed feature exists.
+-   Do not assume video playback is implemented.
+-   Do not assume audio is wanted; it is explicitly not wanted.
+-   Do not assume the old machine's benchmark numbers predict current
+    performance.
+-   Do not assume Niri is the current target environment.
+
+------------------------------------------------------------------------
+
+## 14. First task for the next agent
+
+The next agent should perform **only a read-only repository audit**.
+
+It should return: - Actual directory tree. - Git status and
+modified/untracked files. - Current Python and dependency information. -
+Current source module responsibilities. - Current tests and their
+results, if safely runnable without installing/upgrading anything. -
+Whether the visual Phase 1 changes exist. - Whether video support
+exists. - Any mismatch with this handover. - A proposed next small step.
+
+Then stop and ask the user before editing anything.
+
+**Do not implement audio. Do not modify code during the first audit.**

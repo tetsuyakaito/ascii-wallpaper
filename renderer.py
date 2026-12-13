@@ -66,6 +66,7 @@ class RendererConfig:
     background_color: RGBColor = (0, 0, 0)
     monochrome_color: RGBColor = (230, 230, 230)
     color_mode: ColorMode = "truecolor"
+    antialias: bool = True
     show_fps: bool = False
     max_glyph_cache_entries: int = 8192
 
@@ -301,7 +302,9 @@ class PygameRenderer:
         self._closed = False
         self._fullscreen = self.config.fullscreen
         self._font_cache: dict[tuple[str, int], Any] = {}
+        self._glyph_coverage_cache: dict[tuple[Any, ...], dict[str, float]] = {}
         self._glyph_cache = GlyphSurfaceCache(self.config.max_glyph_cache_entries)
+        self._control_commands: deque[str] = deque()
 
         self._pygame.init()
         try:
@@ -327,6 +330,50 @@ class PygameRenderer:
     def glyph_cache(self) -> GlyphSurfaceCache:
         """Expose cache counters for diagnostics and benchmarking."""
         return self._glyph_cache
+
+    @property
+    def cell_metrics(self) -> tuple[int, int]:
+        """Monospace cell width and line height used for frame layout."""
+        width, _ = self._font.size("M")
+        return width, self._font.get_linesize()
+
+    def calibrate_glyph_coverage(self, charset: str) -> dict[str, float]:
+        """Measure per-cell ink coverage using the active Pygame font settings."""
+        if not isinstance(charset, str) or not charset:
+            raise ValueError("Charset must be a nonempty string.")
+        metrics = self.cell_metrics
+        key = (
+            self._font_path,
+            self.config.font_size,
+            charset,
+            self.config.antialias,
+            metrics,
+        )
+        cached = self._glyph_coverage_cache.get(key)
+        if cached is None:
+            cell_width, cell_height = metrics
+            area_alpha = cell_width * cell_height * 255
+            coverage: dict[str, float] = {}
+            for character in charset:
+                glyph = self._font.render(
+                    character, self.config.antialias, (255, 255, 255)
+                )
+                glyph_width, glyph_height = glyph.get_size()
+                offset_x = (cell_width - glyph_width) // 2
+                offset_y = (cell_height - glyph_height) // 2
+                ink_alpha = 0
+                for y in range(glyph_height):
+                    target_y = y + offset_y
+                    if not 0 <= target_y < cell_height:
+                        continue
+                    for x in range(glyph_width):
+                        target_x = x + offset_x
+                        if 0 <= target_x < cell_width:
+                            ink_alpha += glyph.get_at((x, y)).a
+                coverage[character] = ink_alpha / area_alpha
+            self._glyph_coverage_cache[key] = coverage
+            cached = coverage
+        return dict(cached)
 
     def _set_display_mode(self, size: tuple[int, int] | None = None) -> Any:
         if self._fullscreen:
@@ -370,16 +417,27 @@ class PygameRenderer:
         self._window_size = tuple(self._screen.get_size())
 
     def process_events(self) -> bool:
-        """Handle close, Escape, and window-resize events; return continue status."""
+        """Handle close, Escape, resize, and video playback key commands."""
         pygame = self._pygame
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 return False
             if event.type == pygame.KEYDOWN and event.key == pygame.K_ESCAPE:
                 return False
+            if event.type == pygame.KEYDOWN:
+                if event.key in (getattr(pygame, "K_SPACE", None), getattr(pygame, "K_p", None)):
+                    self._control_commands.append("toggle_pause")
+                elif event.key == getattr(pygame, "K_r", None):
+                    self._control_commands.append("restart")
             if event.type == pygame.VIDEORESIZE and not self._fullscreen:
                 self.resize_window(event.size)
         return True
+
+    def consume_control_commands(self) -> list[str]:
+        """Return and clear queued playback controls (Space/P, R)."""
+        commands = list(self._control_commands)
+        self._control_commands.clear()
+        return commands
 
     def _foreground(self, cell: CellLike) -> RGBColor:
         if self.config.color_mode == "monochrome":
@@ -399,7 +457,7 @@ class PygameRenderer:
         font = self._font
 
         def create_surface() -> Any:
-            surface = font.render(character, True, color)
+            surface = font.render(character, self.config.antialias, color)
             if scale < 0.999:
                 width, height = surface.get_size()
                 target = (max(1, round(width * scale)), max(1, round(height * scale)))
@@ -450,6 +508,8 @@ class PygameRenderer:
                 if cell.character == " ":
                     continue
                 color = self._foreground(cell)
+                if color == tuple(self.config.background_color):
+                    continue
                 glyph = self._glyph_surface(
                     cell.character,
                     color,
@@ -481,6 +541,7 @@ class PygameRenderer:
         self._closed = True
         self._glyph_cache.clear()
         self._font_cache.clear()
+        self._glyph_coverage_cache.clear()
         self._pygame.display.quit()
         self._pygame.font.quit()
         self._pygame.quit()
@@ -524,6 +585,11 @@ class RealtimePreview:
             while max_frames is None or completed_frames < max_frames:
                 if not self.renderer.process_events():
                     break
+                # PygameRenderer also queues video-only pause/restart keys.
+                # Drain them here so the still-image route remains unchanged.
+                consume_commands = getattr(self.renderer, "consume_control_commands", None)
+                if consume_commands is not None:
+                    consume_commands()
                 frame_started = self._clock()
                 generation_started = self._clock()
                 frame = self.frame_source.generate_frame(frame_started - animation_origin)

@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from PIL import Image
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
@@ -24,16 +25,22 @@ from renderer import (
     rgb_to_xterm256,
     xterm256_color_index,
 )
+from preview import _animation_engine
 
 
 class FakeSurface:
-    def __init__(self, size: tuple[int, int]) -> None:
+    def __init__(self, size: tuple[int, int], ink_pixels: int = 0) -> None:
         self._size = size
+        self._ink_pixels = ink_pixels
         self.fills: list[tuple[int, int, int]] = []
         self.blits: list[tuple[Any, tuple[int, int]]] = []
 
     def get_size(self) -> tuple[int, int]:
         return self._size
+
+    def get_at(self, position: tuple[int, int]) -> Any:
+        index = position[1] * self._size[0] + position[0]
+        return SimpleNamespace(a=255 if index < self._ink_pixels else 0)
 
     def fill(self, color: tuple[int, int, int]) -> None:
         self.fills.append(color)
@@ -43,9 +50,15 @@ class FakeSurface:
 
 
 class FakeFont:
-    def __init__(self, size: int, calls: list[tuple[str, tuple[int, int, int]]]) -> None:
+    def __init__(
+        self,
+        size: int,
+        calls: list[tuple[str, tuple[int, int, int]]],
+        coverage: dict[str, float],
+    ) -> None:
         self._size = size
         self.calls = calls
+        self.coverage = coverage
 
     def size(self, text: str) -> tuple[int, int]:
         return (max(1, self._size // 2) * len(text), self._size)
@@ -55,7 +68,9 @@ class FakeFont:
 
     def render(self, text: str, antialias: bool, color: tuple[int, int, int]) -> FakeSurface:
         self.calls.append((text, color))
-        return FakeSurface((max(1, self._size // 2), self._size))
+        size = (max(1, self._size // 2), self._size)
+        ink_pixels = round(size[0] * size[1] * self.coverage.get(text, 0.1))
+        return FakeSurface(size, ink_pixels)
 
 
 class FakePygame:
@@ -66,8 +81,9 @@ class FakePygame:
     K_ESCAPE = 5
     VIDEORESIZE = 6
 
-    def __init__(self) -> None:
+    def __init__(self, coverage: dict[str, float] | None = None) -> None:
         self.font_calls: list[tuple[str, tuple[int, int, int]]] = []
+        self.coverage = coverage or {}
         self.events: list[Any] = []
         self.quit_calls = 0
         self.flip_calls = 0
@@ -94,7 +110,7 @@ class FakePygame:
         )
 
     def _font(self, path: str, size: int) -> FakeFont:
-        return FakeFont(size, self.font_calls)
+        return FakeFont(size, self.font_calls, self.coverage)
 
     def _flip(self) -> None:
         self.flip_calls += 1
@@ -171,6 +187,25 @@ def test_cache_key_includes_foreground_color_and_is_bounded() -> None:
     renderer.close()
 
 
+def test_glyph_coverage_calibration_orders_density_and_caches_results() -> None:
+    pygame = FakePygame({"a": 0.8, "b": 0.3, "c": 0.0})
+    renderer = PygameRenderer(RendererConfig(), pygame_module=pygame)
+    measured = renderer.calibrate_glyph_coverage("abc")
+    assert measured["a"] > measured["b"] > measured["c"]
+    calls_after_first = len(pygame.font_calls)
+    measured["a"] = 0.0  # returned data cannot alter the cached calibration
+    second = renderer.calibrate_glyph_coverage("abc")
+    assert len(pygame.font_calls) == calls_after_first
+    assert second["a"] > second["b"] > second["c"]
+    renderer.close()
+
+
+def test_renderer_exposes_actual_font_cell_metrics() -> None:
+    renderer = PygameRenderer(RendererConfig(font_size=20), pygame_module=FakePygame())
+    assert renderer.cell_metrics == (10, 20)
+    renderer.close()
+
+
 def test_color_modes_quantize_rgb_and_keep_monochrome_constant() -> None:
     assert rgb_to_xterm256((255, 0, 0)) == (255, 0, 0)
     assert xterm256_color_index((255, 0, 0)) == 196
@@ -202,6 +237,47 @@ def test_spaces_keep_cell_layout_and_frame_rows_must_be_rectangular() -> None:
     renderer.close()
 
 
+def test_black_on_black_glyphs_are_skipped_without_changing_frame_data() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(background_color=(0, 0, 0)), pygame_module=pygame
+    )
+    black = FakeCell("@", 0, 0, 0)
+    rendered_frame = frame((black,))
+    renderer.render_frame(rendered_frame)
+    assert pygame.font_calls == []
+    assert renderer._screen.blits == []
+    assert rendered_frame.cells[0][0] is black
+    renderer.close()
+
+
+def test_matching_nonblack_rgb_foreground_is_skipped() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(background_color=(12, 34, 56)), pygame_module=pygame
+    )
+    renderer.render_frame(
+        frame((FakeCell("x", 12, 34, 56), FakeCell("y", 0, 0, 0)))
+    )
+    assert pygame.font_calls == [("y", (0, 0, 0))]
+    assert len(renderer._screen.blits) == 1
+    renderer.close()
+
+
+def test_256color_skip_uses_quantized_foreground_color() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(color_mode="256color", background_color=(255, 0, 0)),
+        pygame_module=pygame,
+    )
+    renderer.render_frame(
+        frame((FakeCell("r", 250, 10, 10), FakeCell("g", 0, 255, 0)))
+    )
+    assert pygame.font_calls == [("g", (0, 255, 0))]
+    assert len(renderer._screen.blits) == 1
+    renderer.close()
+
+
 def test_window_resize_and_escape_event() -> None:
     pygame = FakePygame()
     renderer = PygameRenderer(RendererConfig(resolution=(320, 200)), pygame_module=pygame)
@@ -210,6 +286,20 @@ def test_window_resize_and_escape_event() -> None:
     assert renderer.window_size == (640, 480)
     pygame.events.append(SimpleNamespace(type=pygame.KEYDOWN, key=pygame.K_ESCAPE))
     assert not renderer.process_events()
+    renderer.close()
+
+
+def test_video_playback_controls_queue_pause_and_restart_commands() -> None:
+    pygame = FakePygame()
+    pygame.K_SPACE, pygame.K_p, pygame.K_r = 7, 8, 9
+    renderer = PygameRenderer(RendererConfig(), pygame_module=pygame)
+    pygame.events.extend((
+        SimpleNamespace(type=pygame.KEYDOWN, key=pygame.K_SPACE),
+        SimpleNamespace(type=pygame.KEYDOWN, key=pygame.K_r),
+    ))
+    assert renderer.process_events()
+    assert renderer.consume_control_commands() == ["toggle_pause", "restart"]
+    assert renderer.consume_control_commands() == []
     renderer.close()
 
 
@@ -364,4 +454,26 @@ def test_realtime_preview_closes_backend_when_frame_generation_fails() -> None:
     with pytest.raises(RuntimeError, match="broken source"):
         RealtimePreview(BrokenSource(), backend).run(max_frames=1)
     assert backend.closed
+
+
+def test_preview_effects_change_glyphs_over_time(tmp_path: Path) -> None:
+    image_path = tmp_path / "gray-ramp.png"
+    image = Image.new("RGB", (32, 24))
+    pixels = image.load()
+    for y in range(image.height):
+        for x in range(image.width):
+            value = x * 255 // (image.width - 1)
+            pixels[x, y] = (value, value, value)
+    image.save(image_path)
+
+    engine = _animation_engine(image_path, output_width=32)
+    first = engine.generate_frame(0.0)
+    later = engine.generate_frame(0.5)
+    changed_glyphs = sum(
+        first_cell.character != later_cell.character
+        for first_row, later_row in zip(first.cells, later.cells)
+        for first_cell, later_cell in zip(first_row, later_row)
+    )
+    assert changed_glyphs > 0
+    assert changed_glyphs < first.width * first.height // 8
 

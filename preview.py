@@ -1,9 +1,10 @@
-"""Show a still image as continuously animated ASCII in a Pygame window."""
+"""Preview still images with ASCII effects or play video as direct ASCII frames."""
 
 from __future__ import annotations
 
 import argparse
 from pathlib import Path
+from typing import Mapping
 
 import converter
 from animation import (
@@ -39,7 +40,7 @@ def _rgb(value: str) -> tuple[int, int, int]:
 
 def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path, help="Input still image")
+    parser.add_argument("image", type=Path, help="Input image or video")
     parser.add_argument("--width", type=int, default=120, help="ASCII output columns")
     parser.add_argument("--fps", type=int, choices=(30, 60), default=60, help="Target preview frame rate")
     parser.add_argument("--fullscreen", action="store_true", help="Open fullscreen")
@@ -62,28 +63,43 @@ def make_parser() -> argparse.ArgumentParser:
         help="Background RGB value, for example 0,0,0",
     )
     parser.add_argument("--show-fps", action="store_true", help="Show live timing overlay")
+    parser.add_argument("--loop", action="store_true", help="Loop video input")
+    parser.add_argument("--speed", type=float, default=1.0, help="Video playback speed")
     return parser
 
 
-def _animation_engine(image_path: Path, output_width: int) -> AnimationEngine:
+def _animation_engine(
+    image_path: Path,
+    output_width: int,
+    *,
+    char_aspect_ratio: float | None = None,
+    glyph_coverage: Mapping[str, float] | None = None,
+) -> AnimationEngine:
     """Convert once and prepare a restrained set of time-based effects."""
-    cells = converter.convert_to_cells(image_path, output_width=output_width)
+    conversion_options = {}
+    if char_aspect_ratio is not None:
+        conversion_options["char_aspect_ratio"] = char_aspect_ratio
+    if glyph_coverage is not None:
+        conversion_options["glyph_coverage"] = glyph_coverage
+    cells = converter.convert_to_cells(
+        image_path, output_width=output_width, **conversion_options
+    )
     width, height = len(cells[0]), len(cells)
     config = AnimationConfig(
-        strength=0.55,
+        strength=0.75,
         wave=GlyphWaveConfig(
-            enabled=True, speed=2.2, amplitude=0.45, wavelength=36.0,
-            direction="diagonal",
+            enabled=True, speed=1.7, amplitude=0.9, wavelength=48.0,
+            direction="horizontal",
         ),
         shimmer=AmbientShimmerConfig(
             enabled=True,
-            count=max(1, width * height // 160),
-            amplitude=0.06,
-            frequency=0.28,
+            count=max(1, width * height // 180),
+            amplitude=0.07,
+            frequency=0.25,
             seed=17,
         ),
         light_sweep=LightSweepConfig(
-            enabled=True, speed=5.0, width=max(8.0, width / 12), intensity=0.12
+            enabled=True, speed=2.4, width=7.0, intensity=0.16
         ),
     )
     return AnimationEngine(cells, config)
@@ -96,9 +112,10 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--width must be a positive integer")
     if arguments.font_size < 1:
         parser.error("--font-size must be a positive integer")
+    if arguments.speed <= 0:
+        parser.error("--speed must be greater than zero")
 
     try:
-        engine = _animation_engine(arguments.image, arguments.width)
         renderer = PygameRenderer(
             RendererConfig(
                 resolution=arguments.resolution,
@@ -110,7 +127,37 @@ def main(argv: list[str] | None = None) -> int:
                 show_fps=arguments.show_fps,
             )
         )
-        performance = RealtimePreview(engine, renderer, arguments.fps).run()
+        try:
+            glyph_coverage = renderer.calibrate_glyph_coverage(converter.DEFAULT_CHARSET)
+            char_aspect_ratio = converter.calculate_character_aspect_ratio(
+                *renderer.cell_metrics
+            )
+            if arguments.image.suffix.lower() in {
+                ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".mpeg", ".mpg",
+            }:
+                from video_playback import VideoPlayback
+                from video_source import VideoSource
+
+                with VideoSource(arguments.image) as source:
+                    performance = VideoPlayback(
+                        source,
+                        renderer,
+                        output_width=arguments.width,
+                        char_aspect_ratio=char_aspect_ratio,
+                        glyph_coverage=glyph_coverage,
+                        speed=arguments.speed,
+                        loop=arguments.loop,
+                    ).run()
+            else:
+                engine = _animation_engine(
+                    arguments.image,
+                    arguments.width,
+                    char_aspect_ratio=char_aspect_ratio,
+                    glyph_coverage=glyph_coverage,
+                )
+                performance = RealtimePreview(engine, renderer, arguments.fps).run()
+        finally:
+            renderer.close()
     except KeyboardInterrupt:
         return 130
     except (OSError, RuntimeError, ValueError) as error:
@@ -119,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"Preview ended after {performance.frames_rendered} frames: "
         f"{performance.actual_fps:.1f} FPS, "
-        f"generation {performance.generation_ms:.2f} ms, "
+        f"processing {getattr(performance, 'processing_ms', getattr(performance, 'generation_ms', 0)):.2f} ms, "
         f"rendering {performance.rendering_ms:.2f} ms, "
         f"{performance.dropped_frames} dropped frames."
     )
