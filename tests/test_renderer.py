@@ -1,0 +1,367 @@
+"""Headless tests for renderer behavior using a minimal fake Pygame module."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+from renderer import (
+    FramePerformanceSnapshot,
+    FramePerformanceMonitor,
+    FrameScheduler,
+    PygameRenderer,
+    RealtimePreview,
+    RendererConfig,
+    rgb_to_xterm256,
+    xterm256_color_index,
+)
+
+
+class FakeSurface:
+    def __init__(self, size: tuple[int, int]) -> None:
+        self._size = size
+        self.fills: list[tuple[int, int, int]] = []
+        self.blits: list[tuple[Any, tuple[int, int]]] = []
+
+    def get_size(self) -> tuple[int, int]:
+        return self._size
+
+    def fill(self, color: tuple[int, int, int]) -> None:
+        self.fills.append(color)
+
+    def blit(self, surface: Any, position: tuple[int, int]) -> None:
+        self.blits.append((surface, position))
+
+
+class FakeFont:
+    def __init__(self, size: int, calls: list[tuple[str, tuple[int, int, int]]]) -> None:
+        self._size = size
+        self.calls = calls
+
+    def size(self, text: str) -> tuple[int, int]:
+        return (max(1, self._size // 2) * len(text), self._size)
+
+    def get_linesize(self) -> int:
+        return self._size
+
+    def render(self, text: str, antialias: bool, color: tuple[int, int, int]) -> FakeSurface:
+        self.calls.append((text, color))
+        return FakeSurface((max(1, self._size // 2), self._size))
+
+
+class FakePygame:
+    RESIZABLE = 1
+    FULLSCREEN = 2
+    QUIT = 3
+    KEYDOWN = 4
+    K_ESCAPE = 5
+    VIDEORESIZE = 6
+
+    def __init__(self) -> None:
+        self.font_calls: list[tuple[str, tuple[int, int, int]]] = []
+        self.events: list[Any] = []
+        self.quit_calls = 0
+        self.flip_calls = 0
+        self.mode_calls: list[tuple[tuple[int, int], int]] = []
+
+        def set_mode(size: tuple[int, int], flags: int) -> FakeSurface:
+            self.mode_calls.append((size, flags))
+            return FakeSurface((800, 600) if size == (0, 0) else size)
+
+        self.display = SimpleNamespace(
+            set_mode=set_mode,
+            flip=self._flip,
+            quit=lambda: None,
+        )
+        self.font = SimpleNamespace(
+            init=lambda: None,
+            quit=lambda: None,
+            match_font=lambda family: "/fake/Mono.ttf",
+            Font=self._font,
+        )
+        self.event = SimpleNamespace(get=self._get_events)
+        self.transform = SimpleNamespace(
+            smoothscale=lambda surface, size: FakeSurface(size)
+        )
+
+    def _font(self, path: str, size: int) -> FakeFont:
+        return FakeFont(size, self.font_calls)
+
+    def _flip(self) -> None:
+        self.flip_calls += 1
+
+    def _get_events(self) -> list[Any]:
+        events, self.events = self.events, []
+        return events
+
+    def init(self) -> None:
+        pass
+
+    def quit(self) -> None:
+        self.quit_calls += 1
+
+
+@dataclass(frozen=True)
+class FakeCell:
+    character: str
+    red: int
+    green: int
+    blue: int
+
+
+@dataclass(frozen=True)
+class FakeFrame:
+    cells: tuple[tuple[FakeCell, ...], ...]
+
+
+def frame(*rows: tuple[FakeCell, ...]) -> FakeFrame:
+    return FakeFrame(tuple(rows))
+
+
+def test_renderer_initializes_and_renders_rgb_cells() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(80, 40), font_size=16), pygame_module=pygame
+    )
+    renderer.render_frame(frame((FakeCell("#", 201, 3, 9),)))
+
+    assert renderer.window_size == (80, 40)
+    assert pygame.font_calls == [("#", (201, 3, 9))]
+    assert pygame.flip_calls == 1
+    assert renderer._screen.fills == [(0, 0, 0)]
+    renderer.close()
+
+
+def test_glyph_cache_reuses_same_character_color_and_font() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(RendererConfig(resolution=(80, 40)), pygame_module=pygame)
+    same = FakeCell("@", 12, 34, 56)
+    repeated = frame((same, same))
+
+    renderer.render_frame(repeated)
+    renderer.render_frame(repeated)
+
+    assert len(pygame.font_calls) == 1
+    assert renderer.glyph_cache.misses == 1
+    assert renderer.glyph_cache.hits == 3
+    renderer.close()
+    assert len(renderer.glyph_cache) == 0
+
+
+def test_cache_key_includes_foreground_color_and_is_bounded() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(100, 40), max_glyph_cache_entries=1),
+        pygame_module=pygame,
+    )
+    renderer.render_frame(
+        frame((FakeCell("x", 1, 2, 3), FakeCell("x", 4, 5, 6)))
+    )
+    assert pygame.font_calls == [("x", (1, 2, 3)), ("x", (4, 5, 6))]
+    assert renderer.glyph_cache.evictions == 1
+    renderer.close()
+
+
+def test_color_modes_quantize_rgb_and_keep_monochrome_constant() -> None:
+    assert rgb_to_xterm256((255, 0, 0)) == (255, 0, 0)
+    assert xterm256_color_index((255, 0, 0)) == 196
+
+    pygame = FakePygame()
+    mono = PygameRenderer(
+        RendererConfig(color_mode="monochrome"), pygame_module=pygame
+    )
+    assert mono._foreground(FakeCell("x", 0, 255, 0)) == (230, 230, 230)
+    mono.close()
+
+    palette = PygameRenderer(
+        RendererConfig(color_mode="256color"), pygame_module=FakePygame()
+    )
+    assert palette._foreground(FakeCell("x", 255, 0, 0)) == (255, 0, 0)
+    palette.close()
+
+
+def test_spaces_keep_cell_layout_and_frame_rows_must_be_rectangular() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(RendererConfig(resolution=(80, 40)), pygame_module=pygame)
+    renderer.render_frame(frame((FakeCell(" ", 1, 2, 3), FakeCell("A", 4, 5, 6))))
+    assert len(pygame.font_calls) == 1
+    assert len(renderer._screen.blits) == 1
+    assert renderer._screen.blits[0][1] == (40, 12)
+
+    with pytest.raises(ValueError, match="rectangular"):
+        renderer.render_frame(frame((FakeCell("a", 0, 0, 0),), ()))
+    renderer.close()
+
+
+def test_window_resize_and_escape_event() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(RendererConfig(resolution=(320, 200)), pygame_module=pygame)
+    pygame.events.append(SimpleNamespace(type=pygame.VIDEORESIZE, size=(640, 480)))
+    assert renderer.process_events()
+    assert renderer.window_size == (640, 480)
+    pygame.events.append(SimpleNamespace(type=pygame.KEYDOWN, key=pygame.K_ESCAPE))
+    assert not renderer.process_events()
+    renderer.close()
+
+
+def test_fullscreen_switch_and_close_are_safe_to_repeat() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(320, 200), fullscreen=True), pygame_module=pygame
+    )
+    assert pygame.mode_calls[0] == ((0, 0), pygame.FULLSCREEN)
+    renderer.resize_window((640, 480))  # ignored while fullscreen
+    assert renderer.window_size == (800, 600)
+    renderer.set_fullscreen(False)
+    assert pygame.mode_calls[-1] == ((800, 600), pygame.RESIZABLE)
+    renderer.close()
+    renderer.close()
+    assert pygame.quit_calls == 1
+
+
+def test_fps_overlay_displays_supplied_performance_snapshot() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(show_fps=True), pygame_module=pygame
+    )
+    snapshot = FramePerformanceSnapshot(59.5, 2.0, 3.0, 5.0, 20, 1)
+    renderer.render_frame(frame((FakeCell("#", 10, 20, 30),)), snapshot)
+    assert pygame.font_calls[-1] == (
+        "59.5 FPS  gen 2.0 ms  draw 3.0 ms  drop 1", (230, 230, 230)
+    )
+    renderer.close()
+
+
+def test_invalid_font_path_fails_before_pygame_initialization(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="Font file does not exist"):
+        RendererConfig(font_path=tmp_path / "missing.ttf")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"resolution": (0, 200)},
+        {"resolution": [200, 100]},
+        {"font_size": 0},
+        {"max_glyph_cache_entries": 0},
+        {"background_color": (0, 0, 256)},
+        {"color_mode": "ansi"},
+    ],
+)
+def test_invalid_renderer_configuration_is_rejected(kwargs: dict[str, Any]) -> None:
+    with pytest.raises((ValueError, TypeError)):
+        RendererConfig(**kwargs)
+
+
+class MutableClock:
+    def __init__(self, now: float = 0.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+
+def test_scheduler_paces_at_deadline_without_counting_a_drop() -> None:
+    clock = MutableClock(0.1)
+    scheduler = FrameScheduler(10, clock=clock, sleeper=clock.sleep)
+    assert scheduler.pace(0.0) == 0
+    assert clock.now == pytest.approx(0.1)
+
+
+def test_scheduler_counts_missed_slots_and_waits_for_next_slot() -> None:
+    clock = MutableClock(0.25)
+    scheduler = FrameScheduler(10, clock=clock, sleeper=clock.sleep)
+    assert scheduler.pace(0.0) == 2
+    assert clock.now == pytest.approx(0.3)
+
+
+def test_scheduler_does_not_count_the_current_slot_at_exact_late_boundary() -> None:
+    clock = MutableClock(0.2)
+    scheduler = FrameScheduler(10, clock=clock, sleeper=clock.sleep)
+    assert scheduler.pace(0.0) == 1
+    assert clock.now == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize("timestamp", [True, float("nan"), float("inf")])
+def test_scheduler_rejects_invalid_frame_timestamps(timestamp: float) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        FrameScheduler(30).pace(timestamp)
+
+
+def test_performance_monitor_calculates_fps_and_running_averages() -> None:
+    monitor = FramePerformanceMonitor(window_size=3)
+    monitor.record(0.01, 0.02, 1.0)
+    snapshot = monitor.record(0.03, 0.01, 1.5, dropped_frames=2)
+    assert snapshot.actual_fps == pytest.approx(2.0)
+    assert snapshot.generation_ms == pytest.approx(20)
+    assert snapshot.rendering_ms == pytest.approx(15)
+    assert snapshot.processing_ms == pytest.approx(35)
+    assert snapshot.dropped_frames == 2
+
+
+def test_performance_monitor_rejects_invalid_measurements() -> None:
+    with pytest.raises(ValueError, match="finite and nonnegative"):
+        FramePerformanceMonitor().record(float("nan"), 0.0, 1.0)
+
+
+class StaticFrameSource:
+    def __init__(self) -> None:
+        self.timestamps: list[float] = []
+
+    def generate_frame(self, timestamp: float) -> FakeFrame:
+        self.timestamps.append(timestamp)
+        return frame((FakeCell("*", 255, 255, 255),))
+
+
+class RecordingBackend:
+    def __init__(self) -> None:
+        self.frames: list[FakeFrame] = []
+        self.closed = False
+
+    def process_events(self) -> bool:
+        return True
+
+    def render_frame(self, rendered_frame: FakeFrame, performance: Any) -> None:
+        self.frames.append(rendered_frame)
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_realtime_preview_generates_then_renders_and_closes() -> None:
+    clock = MutableClock()
+    source = StaticFrameSource()
+    backend = RecordingBackend()
+    preview = RealtimePreview(source, backend, 60, clock=clock, sleeper=clock.sleep)
+
+    performance = preview.run(max_frames=2)
+
+    assert len(source.timestamps) == 2
+    assert len(backend.frames) == 2
+    assert source.timestamps == pytest.approx([0.0, 1 / 60])
+    assert performance.actual_fps == pytest.approx(60)
+    assert backend.closed
+
+
+def test_realtime_preview_closes_backend_when_frame_generation_fails() -> None:
+    class BrokenSource:
+        def generate_frame(self, timestamp: float) -> FakeFrame:
+            raise RuntimeError("broken source")
+
+    backend = RecordingBackend()
+    with pytest.raises(RuntimeError, match="broken source"):
+        RealtimePreview(BrokenSource(), backend).run(max_frames=1)
+    assert backend.closed
+
