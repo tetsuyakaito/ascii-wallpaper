@@ -21,6 +21,7 @@ from video_playback import VideoPlayback
 from video_source import VideoFrame, VideoSource, VideoSourceError
 from video_analysis import DirectionCell, GlyphProfile, VideoFrameAnalyzer, analyze_directions
 import converter
+from scene_guidance import guidance_to_grid, parse_guidance
 
 
 @pytest.fixture
@@ -354,3 +355,150 @@ def test_unreliable_nan_flow_does_not_reuse_stale_glyphs() -> None:
     warped = analyzer._flow_warp(gray.copy(), 4, 2)
     assert warped is not None
     assert all(character is None for row in warped for character in row)
+
+
+def test_guidance_simple_region_uses_brightness_fallback() -> None:
+    profiles = {
+        ".": GlyphProfile(".", .08, 0, .0),
+        "-": GlyphProfile("-", .35, 0, .95),
+        "|": GlyphProfile("|", .35, 1.57, .95),
+    }
+    analyzer = VideoFrameAnalyzer(
+        output_width=8, char_aspect_ratio=.5, glyph_profiles=profiles,
+        temporal_stability=False,
+    )
+    cell = converter.RenderedCell(".", 0, 0, 0)
+    direction = DirectionCell(0, .95, .1)
+    assert analyzer._choose_character(cell, direction, None, 1.0, "directional") == "-"
+    assert analyzer._choose_character(cell, direction, None, 1.0, "simple") == "."
+    assert analyzer._choose_character(cell, direction, None, 0.0, "auto") == "."
+
+
+def test_scene_cut_discards_existing_guidance_map() -> None:
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    analyzer = VideoFrameAnalyzer(
+        output_width=8, char_aspect_ratio=.5, flow_backend=(cv2, np),
+        temporal_stability=True,
+    )
+    analyzer._previous_gray = Image.new("L", (160, 80), 0)
+    analyzer._previous_characters = tuple(tuple("." for _ in range(8)) for _ in range(4))
+    guidance = parse_guidance({"regions": [{
+        "id": "subject", "category": "object", "layer": "foreground",
+        "polygon": [[100, 100], [900, 100], [900, 900], [100, 900]],
+        "importance": 1, "detail_priority": 1, "suggested_scale": 1,
+        "glyph_family": "directional", "confidence": 1,
+    }]}, (160, 80))
+    analyzer.set_guidance(guidance)
+    assert analyzer._guidance_grid is not None
+    analyzer._flow_warp(Image.new("L", (160, 80), 255), 8, 4)
+    assert analyzer.last_scene_cut
+    assert analyzer._guidance_grid is None
+
+
+def test_flow_warps_guidance_grid_using_existing_motion_field() -> None:
+    cv2 = pytest.importorskip("cv2")
+    np = pytest.importorskip("numpy")
+    from scene_guidance import GuidanceGrid, warp_guidance_grid
+
+    importance = [[0.0] * 8 for _ in range(4)]
+    detail = [[0.0] * 8 for _ in range(4)]
+    family = [["auto"] * 8 for _ in range(4)]
+    importance[1][3] = detail[1][3] = 1.0
+    family[1][3] = "directional"
+    grid = GuidanceGrid(
+        tuple(tuple(row) for row in importance),
+        tuple(tuple(row) for row in detail),
+        tuple(tuple(row) for row in family),
+    )
+    # current x maps one cell left into the previous image (4 analysis pixels).
+    flow = np.zeros((16, 32, 2), dtype=np.float32)
+    flow[:, :, 0] = -4
+    warped = warp_guidance_grid(grid, flow, (cv2, np))
+    assert warped.importance[1][4] > 0.9
+    assert warped.glyph_family[1][4] == "directional"
+
+
+def test_ai_guidance_falls_back_when_existing_flow_backend_is_unavailable(capsys) -> None:
+    from ai_guidance import GuidanceResult
+
+    class Worker:
+        def __init__(self):
+            self.closed = False
+
+        @property
+        def busy(self):
+            return False
+
+        def submit(self, *_args):
+            raise AssertionError("AI guidance should not submit without flow")
+
+        def take_latest(self):
+            return GuidanceResult(1, 0, None, 0, "unused")
+
+        def close(self):
+            self.closed = True
+
+    worker = Worker()
+    clock, source, renderer = FakeClock(), FakeSource([0]), FakeRenderer()
+    playback = VideoPlayback(
+        source, renderer, output_width=4, clock=clock, sleeper=clock.sleep,
+        convert_frame=_cell_frame, temporal_stability=False, guidance_worker=worker,
+    )
+    stats = playback.run()
+    assert stats.ai_guidance_enabled is False
+    assert worker.closed
+    assert "continuing with the normal video renderer" in capsys.readouterr().err
+
+
+def test_async_ai_guidance_arrives_without_blocking_video_clock() -> None:
+    from ai_guidance import GuidanceResult
+
+    guidance = parse_guidance({"regions": [{
+        "id": "moving-subject", "category": "person", "layer": "foreground",
+        "polygon": [[100, 100], [900, 100], [900, 900], [100, 900]],
+        "importance": 0.9, "detail_priority": 0.9, "suggested_scale": 1,
+        "glyph_family": "directional", "confidence": 0.9,
+    }]}, (32, 16))
+
+    class ImmediateWorker:
+        def __init__(self):
+            self.result = None
+            self.closed = False
+            self.sequence = 0
+
+        @property
+        def busy(self):
+            return False
+
+        def submit(self, image, frame_index):
+            self.sequence += 1
+            self.result = GuidanceResult(
+                self.sequence, frame_index, guidance, 2.5
+            )
+            return self.sequence
+
+        def take_latest(self):
+            result, self.result = self.result, None
+            return result
+
+        def close(self):
+            self.closed = True
+
+    worker = ImmediateWorker()
+    clock, source, renderer = FakeClock(), FakeSource([0, .1]), FakeRenderer()
+    source.frames = [
+        VideoFrame(Image.new("RGB", (32, 16), (80, 100, 120)), timestamp, index)
+        for index, timestamp in enumerate((0, .1))
+    ]
+    playback = VideoPlayback(
+        source, renderer, output_width=1, char_aspect_ratio=.5,
+        clock=clock, sleeper=clock.sleep, convert_frame=_cell_frame,
+        guidance_worker=worker,
+    )
+    stats = playback.run()
+    assert stats.frames_rendered == 2
+    assert stats.ai_guidance_enabled
+    assert stats.ai_guidance_updates == 1
+    assert stats.ai_inference_ms == pytest.approx(2.5)
+    assert worker.closed

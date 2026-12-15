@@ -15,6 +15,7 @@ from typing import Callable, Mapping, Sequence
 from PIL import Image, ImageFilter
 
 import converter
+from scene_guidance import GuidanceGrid, SceneGuidance, guidance_to_grid, warp_guidance_grid
 
 
 VIDEO_DIRECTION_GLYPHS = "-|/\\_="
@@ -266,7 +267,9 @@ class VideoFrameAnalyzer:
         density_values = [profile.coverage for profile in self.glyph_profiles.values()]
         self._density_high = max(density_values, default=0.0)
         self._density_low = min(density_values, default=0.0)
-        self._choice_cache: dict[tuple[int, str, int, int], tuple[str, float, dict[str, float]]] = {}
+        self._choice_cache: dict[
+            tuple[int, str, int, int, int, str], tuple[str, float, dict[str, float]]
+        ] = {}
         self.glyph_coverage = glyph_coverage
         self.temporal_stability = temporal_stability
         self.directional_rendering = directional_rendering
@@ -277,6 +280,8 @@ class VideoFrameAnalyzer:
         self.convert_frame = convert_frame
         self._previous_gray: Image.Image | None = None
         self._previous_characters: tuple[tuple[str, ...], ...] | None = None
+        self._guidance_grid: GuidanceGrid | None = None
+        self._last_flow = None
         self.analysis_ms = 0.0
         self.optical_flow_ms = 0.0
         self.conversion_ms = 0.0
@@ -285,10 +290,29 @@ class VideoFrameAnalyzer:
     def reset(self) -> None:
         self._previous_gray = None
         self._previous_characters = None
+        self._guidance_grid = None
+        self._last_flow = None
         self.last_scene_cut = False
+
+    def set_guidance(self, guidance: SceneGuidance | None) -> None:
+        """Replace the current semantic map after validating its cell dimensions."""
+        if guidance is None:
+            self._guidance_grid = None
+            return
+        self._guidance_grid = guidance_to_grid(guidance, self.output_width, max(1, round(
+            self.output_width * guidance.source_size[1] / guidance.source_size[0]
+            * self.char_aspect_ratio
+        )))
+
+    def set_guidance_grid(self, grid: GuidanceGrid | None) -> None:
+        """Install an already-rasterized map whose dimensions match this output."""
+        if grid is not None and (grid.width != self.output_width or grid.height < 1):
+            raise ValueError("Guidance grid width must match the analyzer output width.")
+        self._guidance_grid = grid
 
     def _flow_warp(self, current_gray: Image.Image, width: int, height: int):
         self.optical_flow_ms = 0.0
+        self._last_flow = None
         if not self.temporal_stability or self.flow_backend is None or self._previous_gray is None:
             return None
         cv2, np = self.flow_backend
@@ -311,6 +335,7 @@ class VideoFrameAnalyzer:
         histogram_change = float(np.abs(current_hist - previous_hist).sum() / (2 * current.size))
         self.last_scene_cut = mean_difference > 42 and histogram_change > 0.45
         if self.last_scene_cut:
+            self._guidance_grid = None
             return None
         started = time.perf_counter()
         # Current-to-previous flow samples the previous glyph at the source
@@ -318,6 +343,7 @@ class VideoFrameAnalyzer:
         flow = cv2.calcOpticalFlowFarneback(
             current, previous, None, 0.5, 4, 21, 5, 7, 1.5, 0
         )
+        self._last_flow = flow
         self.optical_flow_ms = (time.perf_counter() - started) * 1000
         warped: list[list[str | None]] = [[None] * width for _ in range(height)]
         old = self._previous_characters
@@ -341,6 +367,10 @@ class VideoFrameAnalyzer:
                 old_y = round((old_y_px + 0.5) * height / ah - 0.5)
                 if 0 <= old_x < width and 0 <= old_y < height:
                     warped[y][x] = old[old_y][old_x]
+        if self._guidance_grid is not None:
+            self._guidance_grid = warp_guidance_grid(
+                self._guidance_grid, flow, self.flow_backend
+            )
         return warped
 
     def _choose_character(
@@ -348,11 +378,18 @@ class VideoFrameAnalyzer:
         cell: converter.RenderedCell,
         direction: DirectionCell,
         prior: str | None,
+        detail_priority: float | None = None,
+        glyph_family: str = "auto",
     ) -> str:
         profiles = self.glyph_profiles
         default = cell.character
         directional = self._directional_profiles
-        if not directional or direction.coherence < 0.16:
+        guided = detail_priority is not None
+        detail = 1.0 if detail_priority is None else detail_priority
+        if guided and (glyph_family in ("simple", "tonal") or detail < 0.12):
+            return default
+        minimum_coherence = max(0.08, 0.16 - 0.08 * detail) if guided else 0.16
+        if not directional or direction.coherence < minimum_coherence:
             return default
         luma = converter.calculate_luminance((cell.red, cell.green, cell.blue))
         if not profiles or self._density_high - self._density_low <= 1e-8:
@@ -360,7 +397,10 @@ class VideoFrameAnalyzer:
         brightness_bin = min(255, max(0, round(luma)))
         angle_bin = round((direction.angle % math.pi) * 8 / math.pi) % 8
         coherence_bin = min(4, max(0, round(direction.coherence * 4)))
-        key = (brightness_bin, default, angle_bin, coherence_bin)
+        detail_bin = min(4, max(0, round(detail * 4))) if guided else 4
+        detail = detail_bin / 4.0 if guided else 1.0
+        family_key = glyph_family if guided else "auto"
+        key = (brightness_bin, default, angle_bin, coherence_bin, detail_bin, family_key)
         cached = self._choice_cache.get(key)
         if cached is None:
             target = self._density_high + (
@@ -374,13 +414,18 @@ class VideoFrameAnalyzer:
                 density_error = abs(profile.coverage - target) / scale
                 if character in VIDEO_DIRECTION_GLYPHS:
                     angle_error = (1.0 - math.cos(2.0 * (profile.orientation - theta))) * 0.5
-                    density_error += 0.55 * coherence * angle_error
+                    density_error += 0.55 * coherence * angle_error * (
+                        0.5 + 0.5 * detail if guided else 1.0
+                    )
                 scores[character] = density_error
             chosen = default
             chosen_score = scores.get(default, 1.0)
             for profile in directional:
                 candidate_score = scores[profile.character]
-                if candidate_score < chosen_score - 0.025:
+                required_gain = (
+                    0.025 * (1.25 - 0.75 * detail) if guided else 0.025
+                )
+                if candidate_score < chosen_score - required_gain:
                     chosen, chosen_score = profile.character, candidate_score
             cached = (chosen, chosen_score, scores)
             if len(self._choice_cache) >= 4096:
@@ -429,6 +474,9 @@ class VideoFrameAnalyzer:
         directions, current_gray = analyze_directions(image, width, height)
         self.analysis_ms = (time.perf_counter() - started) * 1000
         warped = self._flow_warp(current_gray, width, height)
+        guidance = self._guidance_grid
+        if guidance is not None and (guidance.width != width or guidance.height != height):
+            guidance = None
         started = time.perf_counter()
         output: list[list[converter.RenderedCell]] = []
         current_chars: list[tuple[str, ...]] = []
@@ -437,7 +485,13 @@ class VideoFrameAnalyzer:
             chars = []
             for x, cell in enumerate(row):
                 prior = warped[y][x] if warped is not None else None
-                character = self._choose_character(cell, directions[y][x], prior)
+                if guidance is None:
+                    character = self._choose_character(cell, directions[y][x], prior)
+                else:
+                    character = self._choose_character(
+                        cell, directions[y][x], prior,
+                        guidance.detail[y][x], guidance.glyph_family[y][x],
+                    )
                 foreground, background = self._solve_colors(cell, character)
                 rendered_row.append(replace(
                     cell, character=character, red=foreground[0],

@@ -862,3 +862,75 @@ was active. After full-screen cover scaling, a video run at width 80 on the
 overdue frames in about 27 seconds. See
 `docs/linux_wallpaper_mode.md` for support details and limits. The X11 path and
 other compositors were not available for live testing in this session.
+
+------------------------------------------------------------------------
+
+## 17. Optional AI-assisted adaptive rendering (2026-12-15)
+
+Implementation is on branch `feature/ai-assisted-adaptive-rendering`.
+`GEMINI_API_KEY` enables the optional Gemini provider automatically, per the
+user's preference; `--no-ai-guidance` disables it. When enabled, sampled frames
+are sent to Google's API and the CLI prints a notice. With no key, normal image,
+video, and wallpaper behavior remains in use. The provider uses Python's
+standard-library HTTPS client; core requirements are unchanged. The model is
+overridable with `GEMINI_MODEL`, default `gemini-3.5-flash-lite`.
+
+`scene_guidance.py` validates compact region metadata and rasterizes overlapping
+normalized polygons to output-cell importance/detail maps. `ai_guidance.py`
+contains the Gemini structured-output client, a one-worker latest-request queue,
+and a static-image source adapter. Video uses the existing optical-flow field to
+warp guidance and the existing scene-cut checks; it does not use
+`AnimationEngine`. If the API fails, the response is stale, or video lacks the
+existing flow dependency, rendering continues without AI guidance. Still-image
+analysis is asynchronous and guided subject regions reduce animation strength
+only after a valid result arrives; the existing animation clock/configuration
+is kept.
+
+Tests are in `tests/test_ai_guidance.py` and additions to `tests/test_video.py`.
+The full suite passed with **186 tests**. Before/after renders using local,
+hand-labelled fixture masks are under `output/ai_assisted_adaptive/`; these test
+how guidance affects the renderer and do not establish Gemini segmentation
+quality. On
+`vid1.mp4` frame 30 and `vid2.mp4` frame 30, fixture guidance changed 318/1,920
+and 185/1,920 glyphs and lowered measured mean RGB error from 11.731 to 11.587
+and 11.982 to 11.822, respectively. On the two still samples the measured RGB
+error did not change.
+
+The `--fixture-ai-guidance` video benchmark makes no network requests. The
+latest 720×408, width-80, 30-frame run measured 30.47 FPS, zero drops, and
+15.0ms latency for baseline; 29.71 FPS, one drop, and 38.2ms latency for the
+enhanced renderer; and 28.52 FPS, one drop, 47.7ms latency, 28.0ms processing,
+and 85.2% CPU for fixture guidance. Its 0.09ms provider timing is a local
+fixture, not Gemini latency. Process RSS was a 334.9MiB high-water mark across
+sequential modes, and Python-traced peak was 8.97MiB. The sampled NVIDIA GPU
+reported 0% use and 27/8151MiB global VRAM; this is not process-attributed
+usage. Run
+`python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30 --fixture-ai-guidance`
+for a local repeat, or add `--ai-guidance` only when intentionally sending
+frames to Gemini. See `docs/ai_assisted_adaptive_rendering.md` for behavior,
+privacy, model setup, measured results, commands, and limitations.
+
+A live single-image request using `gemini-3.8-flash` returned three regions for
+`img1.jpg`; the render changed 414 glyphs and RGB error moved from 10.747 to
+10.575 versus enhanced output. The comparison is
+`output/ai_assisted_live/img1/comparison.png`; inspection showed a small visual
+change, not a decisive improvement. The subsequent live video request returned
+HTTP 503 after 4.03s and applied no guidance; its benchmark and fallback results
+are recorded in `output/ai_assisted_live/video_benchmark.json`. Sampled frames
+were transmitted for these live checks. The supplied key is not stored in the
+repository; revoke/rotate it because it was shared in chat.
+
+For the video-only follow-up, `vid1.mp4` frame 30 (PTS 1.0s; current input
+736×414) was rendered at width 80/font size 16 with AI off, then with live
+`gemini-3.8-flash` guidance. The model returned three regions and changed 194
+glyphs; mean RGB error was 11.982 without guidance and 11.805 with it. Visual
+inspection found subtle glyph changes, not a decisive recognizability gain.
+The side-by-side is `output/video_wallpaper_ai_comparison/no_ai_vs_gemini.png`.
+
+Separate 300-frame playback benchmarks measured 30.00 FPS, 5 drops, 41.3ms
+latency without AI. The AI-enabled run measured 21.41 FPS, 133 drops, 61.3ms,
+but the asynchronous Gemini request returned HTTP 503 after about 8 seconds and
+applied zero guidance updates. This is the failed-request fallback path, not
+successful AI-guided playback. Reports are
+`output/video_wallpaper_ai_comparison/playback_no_ai_300.json` and
+`output/video_wallpaper_ai_comparison/playback_with_ai_extended.json`.

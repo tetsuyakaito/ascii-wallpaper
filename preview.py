@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
 from typing import Mapping
 
 import converter
+from ai_guidance import GuidedImageFrameSource, make_guidance_worker
 from animation import (
     AmbientShimmerConfig,
     AnimationConfig,
@@ -65,6 +67,10 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--show-fps", action="store_true", help="Show live timing overlay")
     parser.add_argument("--loop", action="store_true", help="Loop video input")
     parser.add_argument("--speed", type=float, default=1.0, help="Video playback speed")
+    parser.add_argument(
+        "--no-ai-guidance", action="store_true",
+        help="Disable optional Gemini scene analysis even when GEMINI_API_KEY is set",
+    )
     return parser
 
 
@@ -129,9 +135,21 @@ def main(argv: list[str] | None = None) -> int:
         )
         try:
             glyph_coverage = renderer.calibrate_glyph_coverage(converter.DEFAULT_CHARSET)
+            guidance_worker = make_guidance_worker(disabled=arguments.no_ai_guidance)
+            glyph_profiles = (
+                renderer.calibrate_video_glyph_profiles()
+                if guidance_worker is not None else None
+            )
             char_aspect_ratio = converter.calculate_character_aspect_ratio(
                 *renderer.cell_metrics
             )
+            if guidance_worker is not None:
+                print(
+                    "Gemini scene guidance is enabled; sampled image/video frames "
+                    "will be sent to Google. Use --no-ai-guidance to disable it.",
+                    file=sys.stderr,
+                    flush=True,
+                )
             if arguments.image.suffix.lower() in {
                 ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".mpeg", ".mpg",
             }:
@@ -145,8 +163,10 @@ def main(argv: list[str] | None = None) -> int:
                         output_width=arguments.width,
                         char_aspect_ratio=char_aspect_ratio,
                         glyph_coverage=glyph_coverage,
+                        glyph_profiles=glyph_profiles,
                         speed=arguments.speed,
                         loop=arguments.loop,
+                        guidance_worker=guidance_worker,
                     ).run()
             else:
                 engine = _animation_engine(
@@ -155,8 +175,29 @@ def main(argv: list[str] | None = None) -> int:
                     char_aspect_ratio=char_aspect_ratio,
                     glyph_coverage=glyph_coverage,
                 )
-                performance = RealtimePreview(engine, renderer, arguments.fps).run()
+                frame_source = engine
+                if guidance_worker is not None:
+                    source_image = converter.load_image(arguments.image)
+                    guidance_worker.submit(source_image, 0)
+                    frame_source = GuidedImageFrameSource(
+                        source_image,
+                        engine,
+                        guidance_worker,
+                        output_width=arguments.width,
+                        char_aspect_ratio=char_aspect_ratio,
+                        glyph_coverage=glyph_coverage,
+                        glyph_profiles=glyph_profiles or {},
+                    )
+                performance = RealtimePreview(frame_source, renderer, arguments.fps).run()
+                if guidance_worker is not None and frame_source.last_error:
+                    print(
+                        f"AI scene analysis failed ({frame_source.last_error}); "
+                        "continuing with the normal renderer.",
+                        file=sys.stderr,
+                    )
         finally:
+            if "guidance_worker" in locals() and guidance_worker is not None:
+                guidance_worker.close()
             renderer.close()
     except KeyboardInterrupt:
         return 130

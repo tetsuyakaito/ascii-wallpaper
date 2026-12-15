@@ -1,0 +1,20 @@
+[
+  {
+    "input": "samples/img1.jpg",
+    "frame": null,
+    "timestamp": null,
+    "grid": [
+      80,
+      42
+    ],
+    "guidance_source": "gemini",
+    "regions": 3,
+    "guided_glyph_changes_vs_enhanced": 414,
+    "mean_absolute_rgb_error": {
+      "existing": 91.209,
+      "enhanced": 10.747,
+      "guided": 10.575
+    },
+    "comparison": "output/ai_assisted_live/img1/comparison.png"
+  }
+]
