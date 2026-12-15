@@ -1,0 +1,332 @@
+"""Desktop-background renderer for X11 and Wayland layer-shell compositors."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import sys
+from typing import Any
+
+from renderer import PygameRenderer, RendererConfig
+
+
+class WallpaperDisplayError(RuntimeError):
+    """The active desktop cannot host this wallpaper surface."""
+
+
+def select_wallpaper_backend(
+    session_type: str | None,
+    *,
+    layer_shell_supported: bool,
+) -> str:
+    """Choose a real desktop-background API for the active display session."""
+    session = (session_type or "").strip().lower()
+    if session == "x11":
+        return "x11"
+    if session == "wayland":
+        if layer_shell_supported:
+            return "wayland-layer-shell"
+        raise WallpaperDisplayError(
+            "The current Wayland compositor does not expose the wlr-layer-shell "
+            "protocol required for a desktop wallpaper. Fullscreen preview is "
+            "not a wallpaper, so no window was opened."
+        )
+    raise WallpaperDisplayError(
+        "Wallpaper mode supports an X11 desktop or a Wayland compositor with "
+        "wlr-layer-shell. Set XDG_SESSION_TYPE to the active session type."
+    )
+
+
+def cover_geometry(
+    image_size: tuple[int, int], viewport_size: tuple[int, int]
+) -> tuple[float, float, float]:
+    """Return centered scale and offsets that fill a viewport without distortion."""
+    if any(not isinstance(value, int) or value < 1 for value in (*image_size, *viewport_size)):
+        raise ValueError("Image and viewport dimensions must be positive integers.")
+    image_width, image_height = image_size
+    viewport_width, viewport_height = viewport_size
+    scale = max(viewport_width / image_width, viewport_height / image_height)
+    offset_x = (viewport_width - image_width * scale) / 2
+    offset_y = (viewport_height - image_height * scale) / 2
+    return scale, offset_x, offset_y
+
+
+def _add_system_python_packages() -> None:
+    """Make distro PyGObject visible when this project runs inside a venv."""
+    base = Path(sys.base_prefix)
+    version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+    candidates = (
+        base / "lib" / version / "site-packages",
+        base / "lib64" / version / "site-packages",
+    )
+    for candidate in candidates:
+        if candidate.is_dir() and str(candidate) not in sys.path:
+            sys.path.append(str(candidate))
+
+
+def _load_gtk(*, wayland: bool):
+    _add_system_python_packages()
+    try:
+        import gi
+
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        gi.require_version("GdkPixbuf", "2.0")
+        if wayland:
+            gi.require_version("GtkLayerShell", "0.1")
+        from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
+        if wayland:
+            from gi.repository import GtkLayerShell
+        else:
+            GtkLayerShell = None
+        import cairo
+    except (ImportError, ValueError) as error:
+        needed = "GTK 3, PyGObject, and gtk-layer-shell" if wayland else "GTK 3 and PyGObject"
+        raise WallpaperDisplayError(
+            f"Wallpaper mode needs the host system packages for {needed}. "
+            "These are optional desktop integration dependencies and are not "
+            "part of the project's core requirements."
+        ) from error
+
+    initialized, _args = Gtk.init_check([])
+    if not initialized:
+        raise WallpaperDisplayError(
+            "GTK could not connect to the current graphical display session."
+        )
+    return Gtk, Gdk, GdkPixbuf, GLib, GtkLayerShell, cairo
+
+
+class WallpaperRenderer:
+    """Render the existing cell frames into an X11 desktop or Wayland layer.
+
+    GTK owns the visible desktop surface. The existing Pygame renderer draws
+    cells into an SDL dummy-display surface, which is presented by GTK without
+    opening a fullscreen application window or capturing user input.
+    """
+
+    def __init__(self, config: RendererConfig | None = None) -> None:
+        self.config = config or RendererConfig()
+        self._closed = False
+        self._running = True
+        self._pixbuf = None
+        session = os.environ.get("XDG_SESSION_TYPE")
+        if not session and os.environ.get("WAYLAND_DISPLAY"):
+            session = "wayland"
+        elif not session and os.environ.get("DISPLAY"):
+            session = "x11"
+
+        wayland = (session or "").lower() == "wayland"
+        gtk = _load_gtk(wayland=wayland)
+        self._Gtk, self._Gdk, self._GdkPixbuf, self._GLib, layer_shell, self._cairo = gtk
+        layer_shell_available = bool(layer_shell and layer_shell.is_supported())
+        self.backend = select_wallpaper_backend(
+            session,
+            layer_shell_supported=layer_shell_available,
+        )
+        self._GtkLayerShell = layer_shell
+
+        display = self._Gdk.Display.get_default()
+        monitor = display.get_primary_monitor() if display is not None else None
+        if monitor is None and display is not None and display.get_n_monitors():
+            monitor = display.get_monitor(0)
+        if monitor is None:
+            raise WallpaperDisplayError("GTK did not find an active display monitor.")
+        geometry = monitor.get_geometry()
+        resolution = (max(1, geometry.width), max(1, geometry.height))
+
+        self._window = self._Gtk.Window()
+        self._window.set_title("ASCII Wallpaper")
+        self._window.set_decorated(False)
+        self._window.set_resizable(False)
+        self._window.set_accept_focus(False)
+        self._window.set_focus_on_map(False)
+        self._window.set_skip_taskbar_hint(True)
+        self._window.set_skip_pager_hint(True)
+        self._window.connect("destroy", self._on_destroy)
+
+        self._drawing_area = self._Gtk.DrawingArea()
+        self._drawing_area.set_size_request(*resolution)
+        self._drawing_area.connect("draw", self._draw)
+        self._drawing_area.connect("size-allocate", self._on_size_allocate)
+        self._window.add(self._drawing_area)
+
+        if self.backend == "wayland-layer-shell":
+            shell = self._GtkLayerShell
+            shell.init_for_window(self._window)
+            shell.set_namespace(self._window, "ascii-wallpaper")
+            shell.set_monitor(self._window, monitor)
+            # Use the bottom layer so the wallpaper remains above compositor
+            # wallpaper/backdrop surfaces while still staying below apps.
+            shell.set_layer(self._window, shell.Layer.BOTTOM)
+            shell.set_keyboard_interactivity(self._window, shell.KeyboardMode.NONE)
+            shell.set_exclusive_zone(self._window, -1)
+            for edge in (shell.Edge.TOP, shell.Edge.RIGHT, shell.Edge.BOTTOM, shell.Edge.LEFT):
+                shell.set_anchor(self._window, edge, True)
+        else:
+            self._window.set_type_hint(self._Gdk.WindowTypeHint.DESKTOP)
+            self._window.set_keep_below(True)
+            self._window.stick()
+            self._window.move(geometry.x, geometry.y)
+            self._window.set_default_size(*resolution)
+
+        self._window.show_all()
+        self._drain_gtk_events()
+        self._make_input_transparent()
+
+        previous_drivers = {
+            name: os.environ.get(name)
+            for name in ("SDL_VIDEODRIVER", "SDL_AUDIODRIVER")
+        }
+        os.environ["SDL_VIDEODRIVER"] = "dummy"
+        os.environ["SDL_AUDIODRIVER"] = "dummy"
+        try:
+            self._renderer = PygameRenderer(
+                RendererConfig(
+                    resolution=resolution,
+                    font_size=self.config.font_size,
+                    font_path=self.config.font_path,
+                    background_color=self.config.background_color,
+                    monochrome_color=self.config.monochrome_color,
+                    color_mode=self.config.color_mode,
+                    antialias=self.config.antialias,
+                    show_fps=self.config.show_fps,
+                    max_glyph_cache_entries=self.config.max_glyph_cache_entries,
+                )
+            )
+        except Exception:
+            self._window.destroy()
+            raise
+        finally:
+            for name, previous_driver in previous_drivers.items():
+                if previous_driver is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = previous_driver
+
+        self._window_size = resolution
+
+    @property
+    def window_size(self) -> tuple[int, int]:
+        return self._window_size
+
+    @property
+    def cell_metrics(self) -> tuple[int, int]:
+        return self._renderer.cell_metrics
+
+    def calibrate_glyph_coverage(self, charset: str) -> dict[str, float]:
+        return self._renderer.calibrate_glyph_coverage(charset)
+
+    def calibrate_video_glyph_profiles(self) -> dict[str, Any]:
+        return self._renderer.calibrate_video_glyph_profiles()
+
+    def resize_window(self, size: tuple[int, int]) -> None:
+        """Resize the offscreen surface after the compositor changes output size."""
+        if self._closed:
+            return
+        if (
+            not isinstance(size, tuple)
+            or len(size) != 2
+            or any(not isinstance(value, int) or value < 1 for value in size)
+        ):
+            raise ValueError("Window size must contain two positive dimensions.")
+        self._window_size = tuple(size)
+
+    def process_events(self) -> bool:
+        """Dispatch GTK events; the background surface does not take focus."""
+        if self._closed or not self._running:
+            return False
+        self._drain_gtk_events()
+        return self._running
+
+    def request_stop(self) -> None:
+        """Request a clean stop from the launcher's signal handler."""
+        self._running = False
+
+    def consume_control_commands(self) -> list[str]:
+        return []
+
+    def _drain_gtk_events(self) -> None:
+        while self._Gtk.events_pending():
+            self._Gtk.main_iteration_do(False)
+
+    def _on_destroy(self, *_args) -> None:
+        self._running = False
+
+    def _on_size_allocate(self, _widget, allocation) -> None:
+        if allocation.width > 0 and allocation.height > 0:
+            self._window_size = (allocation.width, allocation.height)
+
+    def _make_input_transparent(self) -> None:
+        native_window = self._drawing_area.get_window()
+        if native_window is not None:
+            native_window.input_shape_combine_region(self._cairo.Region(), 0, 0)
+
+    def _draw(self, _widget, context, *_args) -> bool:
+        pixbuf = self._pixbuf
+        if pixbuf is None:
+            red, green, blue = self.config.background_color
+            context.set_source_rgb(red / 255.0, green / 255.0, blue / 255.0)
+            context.paint()
+        else:
+            allocation = _widget.get_allocation()
+            available_width = max(1, allocation.width)
+            available_height = max(1, allocation.height)
+            scale, x, y = cover_geometry(
+                (pixbuf.get_width(), pixbuf.get_height()),
+                (available_width, available_height),
+            )
+            context.save()
+            context.translate(x, y)
+            context.scale(scale, scale)
+            self._Gdk.cairo_set_source_pixbuf(context, pixbuf, 0, 0)
+            context.paint()
+            context.restore()
+        return False
+
+    def render_frame(self, frame, performance=None) -> None:
+        if self._closed:
+            return
+        rows = frame.cells
+        if rows and rows[0]:
+            cell_width, cell_height = self._renderer.cell_metrics
+            grid_width = len(rows[0]) * cell_width
+            grid_height = len(rows) * cell_height
+            scale = min(
+                1.0,
+                self._window_size[0] / grid_width,
+                self._window_size[1] / grid_height,
+            )
+            content_size = (
+                max(1, round(grid_width * scale)),
+                max(1, round(grid_height * scale)),
+            )
+            if self._renderer.window_size != content_size:
+                self._renderer.resize_window(content_size)
+        self._renderer.render_frame(frame, performance)
+        width, height = self._renderer._screen.get_size()
+        pixels = self._renderer._pygame.image.tostring(
+            self._renderer._screen, "RGB"
+        )
+        self._pixbuf = self._GdkPixbuf.Pixbuf.new_from_bytes(
+            self._GLib.Bytes.new(pixels),
+            self._GdkPixbuf.Colorspace.RGB,
+            False,
+            8,
+            width,
+            height,
+            width * 3,
+        )
+        self._drawing_area.queue_draw()
+        self._drain_gtk_events()
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        renderer = getattr(self, "_renderer", None)
+        if renderer is not None:
+            renderer.close()
+        if getattr(self, "_window", None) is not None:
+            self._window.destroy()
+        self._drain_gtk_events()
+

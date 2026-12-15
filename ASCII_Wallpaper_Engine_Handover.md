@@ -826,3 +826,39 @@ Python allocation tracing runs outside timed playback. Re-run
 `python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30`
 after code or dependency changes; do not compare that baseline directly with
 the older traced run documented in `docs/video_support.md`.
+
+------------------------------------------------------------------------
+
+## 16. Minimal Linux wallpaper display mode (2026-12-13)
+
+Implementation is on branch `feature/linux-wallpaper-display`. Use the
+dedicated `wallpaper.py` command, leaving `preview.py` behavior unchanged:
+
+```sh
+source .venv/bin/activate
+python wallpaper.py samples/img1.jpg
+python wallpaper.py samples/vid1.mp4 --width 80 --loop
+```
+
+Ctrl+C in the launching terminal stops the wallpaper cleanly. The background
+surface is keyboard and pointer input transparent. Wayland uses GTK Layer
+Shell's bottom layer so the ASCII wallpaper overlays the compositor wallpaper
+while remaining below normal windows. It refuses to start if the compositor
+does not support `wlr-layer-shell`; it does not substitute fullscreen preview. X11 uses
+a borderless GTK desktop-type window with EWMH keep-below and sticky hints.
+GTK 3 and PyGObject are optional host integration requirements; GTK Layer Shell
+is additionally required on Wayland. Core `requirements.txt` is unchanged.
+Wallpaper output is automatically enlarged with centered, aspect-preserving
+cover behavior to fill the screen; excess edges are cropped.
+Wallpaper video colors foreground glyph ink only and leaves the rest of each
+cell transparent to the configured background. The existing preview keeps its
+prior per-cell color reconstruction behavior.
+
+The current Niri 26.04 Wayland session was exercised. `niri msg layers` listed
+namespace `ascii-wallpaper` under Bottom; a desktop screenshot showed the
+ASCII image, and a temporary Kitty window accepted input while wallpaper mode
+was active. After full-screen cover scaling, a video run at width 80 on the
+1707×1067 logical output rendered 142 frames at 5.3 FPS and dropped 670
+overdue frames in about 27 seconds. See
+`docs/linux_wallpaper_mode.md` for support details and limits. The X11 path and
+other compositors were not available for live testing in this session.

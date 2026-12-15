@@ -254,6 +254,20 @@ def test_colour_solve_preserves_the_cell_average() -> None:
     assert reconstructed == (100, 150, 210)
 
 
+def test_video_text_only_color_mode_leaves_cell_backgrounds_empty() -> None:
+    analyzer = VideoFrameAnalyzer(
+        output_width=8,
+        char_aspect_ratio=.5,
+        glyph_profiles={".": GlyphProfile(".", .2, 0, 0)},
+        temporal_stability=False,
+        color_reconstruction=False,
+    )
+    cells = analyzer.convert(Image.new("RGB", (64, 32), (80, 120, 160)))
+    assert cells
+    assert all(cell.background is None for row in cells for cell in row)
+    assert all((cell.red, cell.green, cell.blue) == (80, 120, 160) for row in cells for cell in row)
+
+
 def test_optional_flow_absence_and_state_reset(monkeypatch) -> None:
     monkeypatch.setattr("video_analysis._load_flow_backend", lambda: None)
     analyzer = VideoFrameAnalyzer(output_width=8, char_aspect_ratio=.5)
