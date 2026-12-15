@@ -22,6 +22,7 @@ from video_source import VideoFrame, VideoSource, VideoSourceError
 from video_analysis import DirectionCell, GlyphProfile, VideoFrameAnalyzer, analyze_directions
 import converter
 from scene_guidance import guidance_to_grid, parse_guidance
+from glyph_matching import GlyphAtlas, GlyphAtlasEntry
 
 
 @pytest.fixture
@@ -267,6 +268,30 @@ def test_video_text_only_color_mode_leaves_cell_backgrounds_empty() -> None:
     assert cells
     assert all(cell.background is None for row in cells for cell in row)
     assert all((cell.red, cell.green, cell.blue) == (80, 120, 160) for row in cells for cell in row)
+
+
+def test_wallpaper_glyph_atlas_is_used_by_video_analyzer_without_animation() -> None:
+    atlas = GlyphAtlas((
+        GlyphAtlasEntry("|", bytes((0, 255, 0, 255)), .5, 0, 1, 0, (0, 0), (0, 0), (2, 2)),
+        GlyphAtlasEntry(" ", bytes(4), 0, 0, 0, 0, (0, 0), (0, 0), (2, 2)),
+    ), (2, 2), "test-font", 12, True)
+    convert_frame = lambda _image, **_kwargs: [[converter.RenderedCell(" ", 0, 0, 0)]]
+    analyzer = VideoFrameAnalyzer(
+        output_width=1,
+        char_aspect_ratio=.5,
+        temporal_stability=False,
+        directional_rendering=False,
+        glyph_atlas=atlas,
+        convert_frame=convert_frame,
+    )
+    frame = Image.new("RGB", (2, 2), (0, 0, 0))
+    frame.putdata([(0, 0, 0), (255, 255, 255), (0, 0, 0), (255, 255, 255)])
+    first = analyzer.convert(frame)
+    second = analyzer.convert(frame)
+    assert first[0][0].character == "|"
+    assert second[0][0].character == first[0][0].character
+    assert first[0][0].background is None
+    assert analyzer.glyph_matching_ms >= 0
 
 
 def test_optional_flow_absence_and_state_reset(monkeypatch) -> None:

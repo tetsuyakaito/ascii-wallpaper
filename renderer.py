@@ -315,6 +315,7 @@ class PygameRenderer:
         self._font_cache: dict[tuple[str, int], Any] = {}
         self._glyph_coverage_cache: dict[tuple[Any, ...], dict[str, float]] = {}
         self._glyph_profile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self._glyph_atlas_cache: dict[tuple[Any, ...], Any] = {}
         self._glyph_cache = GlyphSurfaceCache(self.config.max_glyph_cache_entries)
         self._control_commands: deque[str] = deque()
 
@@ -348,6 +349,11 @@ class PygameRenderer:
         """Monospace cell width and line height used for frame layout."""
         width, _ = self._font.size("M")
         return width, self._font.get_linesize()
+
+    @property
+    def font_path(self) -> str:
+        """Resolved font file used for rendering and persistent cache identity."""
+        return self._font_path
 
     def calibrate_glyph_coverage(self, charset: str) -> dict[str, float]:
         """Measure per-cell ink coverage using the active Pygame font settings."""
@@ -386,6 +392,29 @@ class PygameRenderer:
             self._glyph_coverage_cache[key] = coverage
             cached = coverage
         return dict(cached)
+
+    def calibrate_glyph_atlas(self, charset: str | None = None):
+        """Return cached, font-rasterized printable glyph masks for matching."""
+        from glyph_matching import PRINTABLE_ASCII, calibrate_glyph_atlas
+
+        candidates = PRINTABLE_ASCII if charset is None else charset
+        key = (
+            self._font_path, self.config.font_size, candidates,
+            self.config.antialias, self.cell_metrics,
+        )
+        atlas = self._glyph_atlas_cache.get(key)
+        if atlas is None:
+            atlas = calibrate_glyph_atlas(
+                self._font,
+                cell_size=self.cell_metrics,
+                font_path=self._font_path,
+                font_size=self.config.font_size,
+                antialias=self.config.antialias,
+                charset=candidates,
+                smoothscale=self._pygame.transform.smoothscale,
+            )
+            self._glyph_atlas_cache[key] = atlas
+        return atlas
 
     def calibrate_video_glyph_profiles(self) -> dict[str, Any]:
         """Measure coverage and stroke direction for video-mode glyphs."""
@@ -576,6 +605,39 @@ class PygameRenderer:
             overlay = self._font.render(label, True, self.config.monochrome_color)
             self._screen.blit(overlay, (8, 8))
         self._pygame.display.flip()
+
+    def rasterize_frame(
+        self, frame: FrameLike, resolution: tuple[int, int]
+    ):
+        """Render one cell frame to an RGB Pillow image without presenting it.
+
+        This uses the same font, glyph surfaces, color handling, and cell
+        placement as normal playback. The active display surface and size are
+        restored even if rasterization fails.
+        """
+        from PIL import Image
+
+        if (
+            not isinstance(resolution, tuple)
+            or len(resolution) != 2
+            or any(
+                not isinstance(value, int)
+                or isinstance(value, bool)
+                or value < 1
+                for value in resolution
+            )
+        ):
+            raise ValueError("Raster resolution must contain two positive integers.")
+        old_screen, old_size = self._screen, self._window_size
+        target = self._pygame.Surface(resolution, depth=32)
+        try:
+            self._screen = target
+            self._window_size = resolution
+            self.render_frame(frame, None)
+            rgb = self._pygame.image.tostring(target, "RGB")
+            return Image.frombytes("RGB", resolution, rgb)
+        finally:
+            self._screen, self._window_size = old_screen, old_size
 
     def close(self) -> None:
         """Release display and font resources; safe to call more than once."""

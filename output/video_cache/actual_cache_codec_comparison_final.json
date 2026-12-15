@@ -1,0 +1,128 @@
+{
+  "actual_cache_codec_comparison": {
+    "method": "first N actual raster frames streamed without frame accumulation; encoding includes cache-source decode",
+    "results": [
+      {
+        "bytes": 175754014,
+        "decode_cpu_seconds": 5.891293279999999,
+        "decode_fps": 125.14321110983238,
+        "decode_seconds": 0.7191760480000084,
+        "encode_cpu_seconds": 7.760184067,
+        "encode_fps": 36.63495607690469,
+        "encode_seconds_including_source_decode": 2.456670067000232,
+        "format": "ffv1_mkv",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 7.860664088000002,
+        "round_trip_decode_fps": 34.743498915748695,
+        "round_trip_decode_seconds": 2.590412676001506
+      },
+      {
+        "bytes": 148486610,
+        "decode_cpu_seconds": 1.5216109919999994,
+        "decode_fps": 58.89973315507409,
+        "decode_seconds": 1.5280205050003133,
+        "encode_cpu_seconds": 8.663859984000002,
+        "encode_fps": 10.344514271083249,
+        "encode_seconds_including_source_decode": 8.700263505999828,
+        "format": "png_avi",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 3.369227420999998,
+        "round_trip_decode_fps": 26.595796245574427,
+        "round_trip_decode_seconds": 3.3839934389998234
+      },
+      {
+        "bytes": 133296167,
+        "decode_cpu_seconds": 1.0394701980000036,
+        "decode_fps": 86.19847288015502,
+        "decode_seconds": 1.044102024001404,
+        "encode_cpu_seconds": 5.630080208999999,
+        "encode_fps": 15.916824031324515,
+        "encode_seconds": 5.6543943579999905,
+        "format": "png_sequence",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 2.9202668850000038,
+        "round_trip_decode_seconds": 2.9333599740002683
+      }
+    ],
+    "sample_frame_count": 90,
+    "source_cache_video": "/home/tetsu/.cache/ascii-wallpaper/pre-rendered/41323e3b35196ba69260bce0e1f4bdc3/250fd1274d92de2369e5264f308a910718274bbf405c0698c97871c5132085b8.avi",
+    "source_codec": "png",
+    "source_container_size_bytes": 648590158
+  },
+  "codec_comparison": {
+    "input": {
+      "content": "synthetic colored glyph raster",
+      "frames": 90,
+      "generation_timed": false,
+      "height": 360,
+      "width": 640
+    },
+    "process_memory": {
+      "baseline_rss_bytes": 46669824,
+      "peak_increase_bytes": 111493120,
+      "peak_rss_bytes": 158162944
+    },
+    "results": [
+      {
+        "bytes": 18619744,
+        "decode_cpu_seconds": 0.471647806,
+        "decode_fps": 552.0015751890269,
+        "decode_seconds": 0.163037312000597,
+        "encode_cpu_seconds": 0.4836377019999999,
+        "encode_fps": 576.0367668157207,
+        "encode_seconds": 0.15624002699951234,
+        "format": "ffv1_mkv",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      },
+      {
+        "bytes": 1176156,
+        "decode_cpu_seconds": 0.13434200899999982,
+        "decode_fps": 668.6486502298586,
+        "decode_seconds": 0.13459390699972573,
+        "encode_cpu_seconds": 0.2268754099999999,
+        "encode_fps": 395.6420346411974,
+        "encode_seconds": 0.2274783569991996,
+        "format": "png_avi",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      },
+      {
+        "bytes": 2271453,
+        "decode_cpu_seconds": 0.13898620599999978,
+        "decode_fps": 646.1331950820327,
+        "decode_seconds": 0.13929016599831812,
+        "encode_cpu_seconds": 0.2872481360000001,
+        "encode_fps": 312.4553026190387,
+        "encode_seconds": 0.28804119899905345,
+        "format": "png_sequence",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      }
+    ]
+  }
+}

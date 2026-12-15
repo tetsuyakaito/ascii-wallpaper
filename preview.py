@@ -80,16 +80,46 @@ def _animation_engine(
     *,
     char_aspect_ratio: float | None = None,
     glyph_coverage: Mapping[str, float] | None = None,
+    charset: str = converter.DEFAULT_CHARSET,
+    glyph_atlas=None,
+    source_image=None,
+    background_color: tuple[int, int, int] = (0, 0, 0),
+    color_mode: str = "truecolor",
+    monochrome_color: tuple[int, int, int] = (230, 230, 230),
+    quantize_rgb=None,
 ) -> AnimationEngine:
     """Convert once and prepare a restrained set of time-based effects."""
-    conversion_options = {}
-    if char_aspect_ratio is not None:
-        conversion_options["char_aspect_ratio"] = char_aspect_ratio
-    if glyph_coverage is not None:
-        conversion_options["glyph_coverage"] = glyph_coverage
-    cells = converter.convert_to_cells(
-        image_path, output_width=output_width, **conversion_options
-    )
+    if glyph_atlas is None:
+        conversion_options = {"charset": charset}
+        if char_aspect_ratio is not None:
+            conversion_options["char_aspect_ratio"] = char_aspect_ratio
+        if glyph_coverage is not None:
+            conversion_options["glyph_coverage"] = glyph_coverage
+        cells = converter.convert_to_cells(
+            image_path, output_width=output_width, **conversion_options
+        )
+    else:
+        from glyph_matching import match_image_cells
+
+        original = source_image if source_image is not None else converter.load_image(image_path)
+        _columns, rows = converter.calculate_output_dimensions(
+            original.width,
+            original.height,
+            output_width,
+            converter.DEFAULT_CHAR_ASPECT_RATIO
+            if char_aspect_ratio is None else char_aspect_ratio,
+        )
+        empty_cell = converter.RenderedCell(" ", 0, 0, 0)
+        cells = [[empty_cell for _ in range(output_width)] for _ in range(rows)]
+        cells, _matching_ms = match_image_cells(
+            original,
+            cells,
+            glyph_atlas,
+            background_color=background_color,
+            color_mode=color_mode,
+            monochrome_color=monochrome_color,
+            quantize_rgb=quantize_rgb,
+        )
     width, height = len(cells[0]), len(cells)
     config = AnimationConfig(
         strength=0.75,
@@ -108,7 +138,7 @@ def _animation_engine(
             enabled=True, speed=2.4, width=7.0, intensity=0.16
         ),
     )
-    return AnimationEngine(cells, config)
+    return AnimationEngine(cells, config, charset=charset)
 
 
 def main(argv: list[str] | None = None) -> int:

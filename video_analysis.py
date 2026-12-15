@@ -254,6 +254,11 @@ class VideoFrameAnalyzer:
         temporal_stability: bool = True,
         directional_rendering: bool = True,
         color_reconstruction: bool = True,
+        glyph_atlas=None,
+        background_color: tuple[int, int, int] = (0, 0, 0),
+        color_mode: str = "truecolor",
+        monochrome_color: tuple[int, int, int] = (230, 230, 230),
+        quantize_rgb: Callable[[tuple[int, int, int]], tuple[int, int, int]] | None = None,
         flow_backend=None,
         convert_frame: Callable[..., list[list[converter.RenderedCell]]] = converter.convert_image_to_cells,
     ) -> None:
@@ -274,6 +279,11 @@ class VideoFrameAnalyzer:
         self.temporal_stability = temporal_stability
         self.directional_rendering = directional_rendering
         self.color_reconstruction = color_reconstruction
+        self.glyph_atlas = glyph_atlas
+        self.background_color = background_color
+        self.color_mode = color_mode
+        self.monochrome_color = monochrome_color
+        self.quantize_rgb = quantize_rgb
         self.flow_backend = flow_backend if flow_backend is not None else (
             _load_flow_backend() if temporal_stability else None
         )
@@ -285,6 +295,8 @@ class VideoFrameAnalyzer:
         self.analysis_ms = 0.0
         self.optical_flow_ms = 0.0
         self.conversion_ms = 0.0
+        self.glyph_matching_ms = 0.0
+        self.color_reconstruction_ms = 0.0
         self.last_scene_cut = False
 
     def reset(self) -> None:
@@ -439,6 +451,17 @@ class VideoFrameAnalyzer:
     def _solve_colors(
         self, cell: converter.RenderedCell, character: str
     ) -> tuple[tuple[int, int, int], tuple[int, int, int] | None]:
+        if not self.color_reconstruction:
+            return self._solve_colors_values(cell, character)
+        started = time.perf_counter()
+        try:
+            return self._solve_colors_values(cell, character)
+        finally:
+            self.color_reconstruction_ms += (time.perf_counter() - started) * 1000
+
+    def _solve_colors_values(
+        self, cell: converter.RenderedCell, character: str
+    ) -> tuple[tuple[int, int, int], tuple[int, int, int] | None]:
         profile = self.glyph_profiles.get(character)
         if not self.color_reconstruction or profile is None:
             return (cell.red, cell.green, cell.blue), None
@@ -465,42 +488,88 @@ class VideoFrameAnalyzer:
             glyph_coverage=self.glyph_coverage,
         )
         self.conversion_ms = (time.perf_counter() - conversion_started) * 1000
-        if not self.directional_rendering:
+        self.glyph_matching_ms = 0.0
+        self.color_reconstruction_ms = 0.0
+        if not self.directional_rendering and self.glyph_atlas is None:
             self.analysis_ms = 0.0
             self.optical_flow_ms = 0.0
             return cells
         width, height = (len(cells[0]), len(cells)) if cells and cells[0] else (0, 0)
-        started = time.perf_counter()
-        directions, current_gray = analyze_directions(image, width, height)
-        self.analysis_ms = (time.perf_counter() - started) * 1000
-        warped = self._flow_warp(current_gray, width, height)
-        guidance = self._guidance_grid
-        if guidance is not None and (guidance.width != width or guidance.height != height):
-            guidance = None
-        started = time.perf_counter()
-        output: list[list[converter.RenderedCell]] = []
-        current_chars: list[tuple[str, ...]] = []
-        for y, row in enumerate(cells):
-            rendered_row = []
-            chars = []
-            for x, cell in enumerate(row):
-                prior = warped[y][x] if warped is not None else None
-                if guidance is None:
-                    character = self._choose_character(cell, directions[y][x], prior)
-                else:
-                    character = self._choose_character(
-                        cell, directions[y][x], prior,
-                        guidance.detail[y][x], guidance.glyph_family[y][x],
-                    )
-                foreground, background = self._solve_colors(cell, character)
-                rendered_row.append(replace(
-                    cell, character=character, red=foreground[0],
-                    green=foreground[1], blue=foreground[2], background=background,
-                ))
-                chars.append(character)
-            output.append(rendered_row)
-            current_chars.append(tuple(chars))
-        self.analysis_ms += (time.perf_counter() - started) * 1000
-        self._previous_gray = current_gray
-        self._previous_characters = tuple(current_chars)
+        directions = None
+        current_gray = None
+        warped = None
+        if not self.directional_rendering:
+            self.analysis_ms = 0.0
+            self.optical_flow_ms = 0.0
+            output = cells
+        else:
+            started = time.perf_counter()
+            directions, current_gray = analyze_directions(image, width, height)
+            self.analysis_ms = (time.perf_counter() - started) * 1000
+            warped = self._flow_warp(current_gray, width, height)
+            guidance = self._guidance_grid
+            if guidance is not None and (guidance.width != width or guidance.height != height):
+                guidance = None
+            started = time.perf_counter()
+            output: list[list[converter.RenderedCell]] = []
+            current_chars: list[tuple[str, ...]] = []
+            for y, row in enumerate(cells):
+                rendered_row = []
+                chars = []
+                for x, cell in enumerate(row):
+                    prior = warped[y][x] if warped is not None else None
+                    if guidance is None:
+                        character = self._choose_character(cell, directions[y][x], prior)
+                    else:
+                        character = self._choose_character(
+                            cell, directions[y][x], prior,
+                            guidance.detail[y][x], guidance.glyph_family[y][x],
+                        )
+                    foreground, background = self._solve_colors(cell, character)
+                    rendered_row.append(replace(
+                        cell, character=character, red=foreground[0],
+                        green=foreground[1], blue=foreground[2], background=background,
+                    ))
+                    chars.append(character)
+                output.append(rendered_row)
+                current_chars.append(tuple(chars))
+            row_processing_ms = (time.perf_counter() - started) * 1000
+            self.analysis_ms += max(0.0, row_processing_ms - self.color_reconstruction_ms)
+
+        if self.glyph_atlas is not None:
+            from glyph_matching import match_image_cells
+
+            preferred = [[cell.character for cell in row] for row in output]
+            started = time.perf_counter()
+            matching_timing: dict[str, float] = {}
+            output, self.glyph_matching_ms = match_image_cells(
+                image,
+                output,
+                self.glyph_atlas,
+                background_color=self.background_color,
+                color_mode=self.color_mode,
+                monochrome_color=self.monochrome_color,
+                quantize_rgb=self.quantize_rgb,
+                directions=directions,
+                preferred_characters=preferred,
+                prior_characters=warped,
+                timing=matching_timing,
+            )
+            matching_total_ms = max(
+                self.glyph_matching_ms, (time.perf_counter() - started) * 1000
+            )
+            matcher_color_ms = min(
+                matching_total_ms,
+                matching_timing.get("color_reconstruction_ms", 0.0),
+            )
+            self.glyph_matching_ms = max(
+                0.0, matching_total_ms - matcher_color_ms
+            )
+            self.color_reconstruction_ms += matcher_color_ms
+
+        if current_gray is not None:
+            self._previous_gray = current_gray
+        self._previous_characters = tuple(
+            tuple(cell.character for cell in row) for row in output
+        )
         return output

@@ -5,6 +5,7 @@ Run the dedicated `wallpaper.py` command from the project root:
 ```sh
 source .venv/bin/activate
 python wallpaper.py samples/img1.jpg
+python wallpaper.py samples/vid1.mp4 --loop
 python wallpaper.py samples/vid1.mp4 --width 80 --loop
 ```
 
@@ -54,21 +55,26 @@ Kitty accepted typed input while wallpaper mode was active. The image and
 video command-line paths use the same `AnimationEngine` and `VideoPlayback`
 pipelines as preview mode respectively.
 
-Wallpaper frames are automatically enlarged with centered, aspect-preserving
-cover scaling so the monitor is filled. If the rendered frame's aspect ratio
-differs from the screen, excess sides or top/bottom are cropped; the ASCII
-image is not distorted.
+Wallpaper mode now calculates its default cell grid from the active display,
+source aspect ratio, and the selected font's measured cell dimensions. For
+DejaVu Sans Mono 16 px (10×19 cells) on 1920×1080, a 16:9 source uses a
+190×56 grid. A portrait image uses fewer columns so its full proportions stay
+visible. Pass `--width N` to override the automatic column count. The output
+is contain-fitted without cropping or distortion; empty margins show the
+configured background.
 
 Wallpaper video mode colors glyph ink only. Per-cell background reconstruction
 is disabled, so unpainted parts of each character cell show the configured
 desktop background. The existing video preview path keeps its current color
 reconstruction behavior.
 
-After adding full-screen cover scaling, a live run of `samples/vid1.mp4` at
-width 80 rendered 142 frames at 5.3 FPS and dropped 670 overdue frames over
-about 27 seconds. The increased full-screen scaling cost makes video playback
-slow on this large logical output; the visual fills the screen, but playback
-does not reach real-time frame rates.
+Video benchmark results for the new automatic glyph-matching path and its
+80-column trade-offs are documented in
+[`wallpaper_1080p_quality.md`](wallpaper_1080p_quality.md). The automatic
+native FHD path preserves timestamps and drops obsolete frames, but the
+measured glyph matching cost prevents real-time 30 FPS playback on the tested
+machine. Use `--width` to choose a smaller grid when playback fluidity is more
+important.
 
 GTK Layer Shell's platform support and API are documented by the
 [upstream project](https://github.com/wmww/gtk-layer-shell). Niri documents

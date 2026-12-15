@@ -17,3 +17,4 @@ if not .venv/bin/python -c "import pygame, PIL" 2>/dev/null
 end
 
 exec .venv/bin/python preview.py $argv
+w i havent given it a thought like adding animations to the site , i guess we can try

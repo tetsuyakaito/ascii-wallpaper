@@ -1,0 +1,29 @@
+{
+  "source": "samples/vid1.mp4",
+  "cache_video": "/home/tetsu/.cache/ascii-wallpaper/pre-rendered/41323e3b35196ba69260bce0e1f4bdc3/250fd1274d92de2369e5264f308a910718274bbf405c0698c97871c5132085b8.avi",
+  "resolution": [
+    1920,
+    1080
+  ],
+  "grid": [
+    190,
+    56
+  ],
+  "font": "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+  "frame_timestamp": 0.0,
+  "live_equals_cached_pixels": true,
+  "mean_absolute_rgb_delta": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "live_sha256": "392f76d0b9c0cdca95e53a93ba721d3e39437168d561d4dd56b0de97197a2af4",
+  "cached_sha256": "392f76d0b9c0cdca95e53a93ba721d3e39437168d561d4dd56b0de97197a2af4",
+  "files": [
+    "source_first_frame.png",
+    "live_first_frame.png",
+    "cached_first_frame.png",
+    "source_and_ascii.png",
+    "live_vs_cached.png"
+  ]
+}

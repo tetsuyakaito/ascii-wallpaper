@@ -51,6 +51,8 @@ class VideoPlaybackSnapshot:
     ai_requests: int = 0
     ai_guidance_updates: int = 0
     ai_guidance_enabled: bool = False
+    glyph_matching_ms: float = 0.0
+    color_reconstruction_ms: float = 0.0
 
 
 class VideoPlayback:
@@ -75,6 +77,11 @@ class VideoPlayback:
         color_reconstruction: bool = True,
         glyph_profiles: Mapping[str, GlyphProfile] | None = None,
         guidance_worker: LatestGuidanceWorker | None = None,
+        glyph_atlas=None,
+        background_color: tuple[int, int, int] = (0, 0, 0),
+        color_mode: str = "truecolor",
+        monochrome_color: tuple[int, int, int] = (230, 230, 230),
+        quantize_rgb=None,
     ) -> None:
         if not isinstance(output_width, int) or isinstance(output_width, bool) or output_width < 1:
             raise ValueError("Output width must be a positive integer.")
@@ -109,6 +116,11 @@ class VideoPlayback:
             temporal_stability=temporal_stability,
             directional_rendering=directional_rendering,
             color_reconstruction=color_reconstruction,
+            glyph_atlas=glyph_atlas,
+            background_color=background_color,
+            color_mode=color_mode,
+            monochrome_color=monochrome_color,
+            quantize_rgb=quantize_rgb,
             convert_frame=convert_frame,
         )
         self.guidance_worker = guidance_worker
@@ -142,6 +154,8 @@ class VideoPlayback:
         self._processing_times: deque[float] = deque(maxlen=60)
         self._analysis_times: deque[float] = deque(maxlen=60)
         self._flow_times: deque[float] = deque(maxlen=60)
+        self._glyph_matching_times: deque[float] = deque(maxlen=60)
+        self._color_reconstruction_times: deque[float] = deque(maxlen=60)
         self._latencies: deque[float] = deque(maxlen=60)
         self.frames_rendered = 0
         self.dropped_frames = 0
@@ -242,6 +256,8 @@ class VideoPlayback:
             self._ai_request_count,
             self._ai_update_count,
             self.ai_guidance_enabled,
+            mean(self._glyph_matching_times),
+            mean(self._color_reconstruction_times),
         )
 
     def _submit_guidance(self, image, frame_index: int, *, force: bool = False) -> None:
@@ -357,7 +373,17 @@ class VideoPlayback:
                     current_signature, self._ai_last_signature
                 ) >= 22:
                     self._submit_guidance(selected.image, selected.index)
-                self._conversion_times.append(self.analyzer.conversion_ms / 1000.0)
+                self._glyph_matching_times.append(self.analyzer.glyph_matching_ms)
+                self._color_reconstruction_times.append(
+                    self.analyzer.color_reconstruction_ms
+                )
+                self._conversion_times.append(
+                    (
+                        self.analyzer.conversion_ms
+                        + self.analyzer.glyph_matching_ms
+                        + self.analyzer.color_reconstruction_ms
+                    ) / 1000.0
+                )
                 self._analysis_times.append(self.analyzer.analysis_ms)
                 self._flow_times.append(self.analyzer.optical_flow_ms)
                 rendered = VideoPlaybackFrame(

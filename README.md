@@ -43,3 +43,24 @@ system python (which then reports `Pygame is required …`):
 
 After activation, `python preview.py samples/vid1.mp4 --width 80
 --color-mode truecolor` works as shown in the docs under `docs/`.
+
+## Linux wallpaper mode
+
+Wallpaper mode chooses a font-calibrated grid that fits the active display by
+default. Supply `--width` to override it:
+
+```sh
+.venv/bin/python wallpaper.py samples/img2.jpg
+.venv/bin/python wallpaper.py samples/vid1.mp4
+.venv/bin/python wallpaper.py samples/vid1.mp4 --width 80
+```
+
+See [`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for
+the glyph matching pipeline, visual comparisons, and Full HD video benchmark.
+
+Video wallpaper loops by default; pass `--no-loop` to play once. Video mode
+pre-renders a lossless Full HD raster cache on first use and reuses it on later
+launches. Use `--rebuild-cache` to regenerate, `--live` to use the existing
+live converter, or `--clear-cache` to remove that video's cached variants. See
+[`docs/persistent_video_cache.md`](docs/persistent_video_cache.md) for codec
+measurements, timing, cache location, and limitations.

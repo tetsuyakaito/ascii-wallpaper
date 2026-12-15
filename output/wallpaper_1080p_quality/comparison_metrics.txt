@@ -1,0 +1,8 @@
+Input: samples/img2.jpg
+Source dimensions: 1179×2556
+Display: 1920×1080
+Font: /usr/share/fonts/TTF/DejaVuSansMono.ttf at 16px; cell 10×19px
+Atlas candidates: 95
+Previous grid: 80×91
+Updated grid: 49×56
+Mean absolute RGB error vs contained source: previous=6.96, updated=6.26

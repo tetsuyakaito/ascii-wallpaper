@@ -934,3 +934,88 @@ applied zero guidance updates. This is the failed-request fallback path, not
 successful AI-guided playback. Reports are
 `output/video_wallpaper_ai_comparison/playback_no_ai_300.json` and
 `output/video_wallpaper_ai_comparison/playback_with_ai_extended.json`.
+
+------------------------------------------------------------------------
+
+## 18. Native Full HD wallpaper quality (2026-12-15)
+
+Implementation is on branch `feature/wallpaper-1080p-visual-quality`, based on
+the verified `feature/ai-assisted-adaptive-rendering` branch. Wallpaper mode
+now defaults to a display/font/source-aspect-derived grid; `--width` remains a
+manual override. The preview command and its default width are unchanged.
+
+`glyph_matching.py` rasterizes printable ASCII with the active font and
+antialias setting, filters unsupported and duplicate masks, orders candidates
+by measured coverage, and caches per-font atlases and NumPy-ready masks. Image
+mode matches its base cells before passing them to the existing
+`AnimationEngine`. Video mode ranks those same glyph masks after its existing
+direction and optical-flow analysis; it sends matched cells directly to the
+renderer and still does not use `AnimationEngine`. The matcher ranks all
+candidate masks at half-cell resolution, then fits the chosen glyph's RGB
+against the full-resolution cell. The configured cell background remains
+transparent. `wallpaper_display.py` uses contain scaling, avoiding crop and
+distortion when the cell grid and display differ slightly in aspect ratio.
+No core dependency was added; NumPy acceleration is optional and the Pillow
+fallback remains available.
+
+The user selected `samples/img2.jpg` (pink cat) as the visual reference. With
+DejaVu Sans Mono 16 px (10×19 cell metrics) on a 1920×1080 output, the previous
+80×91 render and updated 49×56 render were compared with the same font,
+background, truecolor mode, source and animation timestamp. Mean absolute RGB
+error versus a contained source panel measured 6.96 before and 6.25 after
+(about 10.2% lower). Inspected output remains recognizable and shows more
+localized fur/face structure. Images and metrics are under
+`output/wallpaper_1080p_quality/after_optimizations/`; the script is
+`benchmarks/compare_wallpaper_quality.py`.
+
+The warmed 30-frame `samples/vid1.mp4` benchmark at 1920×1080 measured 30.42 FPS
+with 0 drops for legacy width 80, 30.01 FPS with 1 drop for Living-ASCII width
+80, and 2.65 FPS with 298 drops for the automatic 190×56 glyph-atlas path.
+For the automatic path, mean decode was 0.61 ms, conversion including matching
+283.59 ms, direction analysis 41.38 ms, optical flow 3.52 ms, glyph matching
+148.35 ms, foreground-color reconstruction 89.08 ms, rendering 24.95 ms, total
+measured frame processing 353.44 ms, playback latency 387.06 ms, process CPU
+use 793.6% of one core, and isolated-process peak RSS 202.2 MiB. CPU above 100%
+reflects multiple active threads. It does not sustain real-time playback; glyph
+matching, color fitting and direction analysis are the main bottlenecks. The
+player preserves source timestamps and drops overdue frames rather than
+buffering them. JSON/CSV results are in
+`output/wallpaper_1080p_quality/video_benchmark_30frames.*`; repeat with
+`benchmarks/benchmark_wallpaper_video_fhd.py`. GPU utilization was not sampled.
+
+The full suite after this phase passed **201 tests**. See
+`docs/wallpaper_1080p_quality.md` for usage, commands, visual files, exact
+measurements, and limitations.
+
+------------------------------------------------------------------------
+
+## 19. Persistent pre-rendered video playback (2026-12-15)
+
+Video inputs now default to a persistent, lossless Full HD raster cache;
+`--rebuild-cache`, `--live`, and `--clear-cache` are available. Static image
+playback remains on its existing animation path. A cache hit bypasses glyph
+calibration, conversion, direction analysis, color fitting, and Gemini worker
+creation; it decodes cached PNG/AVI frames incrementally on the existing GTK
+wallpaper surface. Optional Gemini guidance is sampled only during a cache
+build when the existing key-based opt-in is enabled, and AI mode/model are
+part of the cache key.
+
+FFV1/MKV, PNG/AVI and PNG frame sequences were round-trip tested. On 90 actual
+1920×1080 raster frames, each format was pixel-exact with 0 ms timestamp error.
+The selected single-file PNG/AVI cache preserves millisecond source PTS and
+decoded the complete 393-frame sample at 48.8 FPS. Its full cache is
+648,590,158 bytes for `samples/vid1.mp4` (736×414, 30 FPS, 13.1 s). First
+generation took 179.8 s including calibration and full output validation;
+the largest measured stage was glyph matching (58.55 s), then PNG encoding
+(33.63 s) and color fitting (29.26 s). A separate 30-frame Full HD build
+sample peaked at 264,028,160 bytes RSS. GTK presentation/compositor latency was
+not benchmarked.
+
+First-frame live rendering and cache decoding were compared using the same
+font, settings, grid, and decoded frame. The 1920×1080 RGB buffers matched
+exactly. The source/ASCII and live/cache comparison images are under
+`output/video_cache/visual/`; codec, complete-build, cache-hit, and short
+memory measurements are under `output/video_cache/`. Cache storage can be
+large; `--clear-cache` removes generated variants for one source. See
+`docs/persistent_video_cache.md` for reproducible commands, measurements,
+timing behavior, and limitations.

@@ -51,6 +51,20 @@ def cover_geometry(
     return scale, offset_x, offset_y
 
 
+def contain_geometry(
+    image_size: tuple[int, int], viewport_size: tuple[int, int]
+) -> tuple[float, float, float]:
+    """Return centered scale and offsets that show the full frame."""
+    if any(not isinstance(value, int) or value < 1 for value in (*image_size, *viewport_size)):
+        raise ValueError("Image and viewport dimensions must be positive integers.")
+    image_width, image_height = image_size
+    viewport_width, viewport_height = viewport_size
+    scale = min(viewport_width / image_width, viewport_height / image_height)
+    offset_x = (viewport_width - image_width * scale) / 2
+    offset_y = (viewport_height - image_height * scale) / 2
+    return scale, offset_x, offset_y
+
+
 def _add_system_python_packages() -> None:
     """Make distro PyGObject visible when this project runs inside a venv."""
     base = Path(sys.base_prefix)
@@ -213,8 +227,15 @@ class WallpaperRenderer:
     def cell_metrics(self) -> tuple[int, int]:
         return self._renderer.cell_metrics
 
+    @property
+    def font_path(self) -> str:
+        return self._renderer.font_path
+
     def calibrate_glyph_coverage(self, charset: str) -> dict[str, float]:
         return self._renderer.calibrate_glyph_coverage(charset)
+
+    def calibrate_glyph_atlas(self, charset: str | None = None):
+        return self._renderer.calibrate_glyph_atlas(charset)
 
     def calibrate_video_glyph_profiles(self) -> dict[str, Any]:
         return self._renderer.calibrate_video_glyph_profiles()
@@ -271,7 +292,7 @@ class WallpaperRenderer:
             allocation = _widget.get_allocation()
             available_width = max(1, allocation.width)
             available_height = max(1, allocation.height)
-            scale, x, y = cover_geometry(
+            scale, x, y = contain_geometry(
                 (pixbuf.get_width(), pixbuf.get_height()),
                 (available_width, available_height),
             )
@@ -307,6 +328,24 @@ class WallpaperRenderer:
         pixels = self._renderer._pygame.image.tostring(
             self._renderer._screen, "RGB"
         )
+        self._set_rgb_pixels(pixels, width, height)
+
+    def rasterize_frame(self, frame, resolution: tuple[int, int]):
+        """Use the current Pygame renderer to create an offscreen RGB raster."""
+        return self._renderer.rasterize_frame(frame, resolution)
+
+    def render_raster_image(self, image) -> None:
+        """Present a decoded pre-rendered frame on the existing GTK surface."""
+        if self._closed:
+            return
+        if getattr(image, "mode", None) != "RGB":
+            image = image.convert("RGB")
+        width, height = image.size
+        if width < 1 or height < 1:
+            raise ValueError("Raster image dimensions must be positive.")
+        self._set_rgb_pixels(image.tobytes(), width, height)
+
+    def _set_rgb_pixels(self, pixels: bytes, width: int, height: int) -> None:
         self._pixbuf = self._GdkPixbuf.Pixbuf.new_from_bytes(
             self._GLib.Bytes.new(pixels),
             self._GdkPixbuf.Colorspace.RGB,
