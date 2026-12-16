@@ -25,6 +25,7 @@ from video_cache import (
     PreRenderedVideoCache,
     VideoCacheError,
     build_pre_rendered_video,
+    repack_legacy_cache,
     sha256_file,
 )
 from video_source import VideoFrame, VideoSource
@@ -87,7 +88,11 @@ def _settings() -> dict:
         "direction": {"enabled": True},
         "temporal_stability": {"enabled": True},
         "ai_guidance": False,
-        "video": {"container": "avi", "codec": "png", "pixel_format": "rgb24"},
+        "video": {
+            "container": "matroska", "codec": "h264",
+            "encoder": "libx264rgb", "pixel_format": "rgb24",
+            "encoder_options": {"crf": "0", "preset": "ultrafast"},
+        },
     }
 
 
@@ -147,8 +152,9 @@ def test_generation_is_lossless_vfr_validated_and_cache_reuses_without_rasterizi
     assert hit is False
     assert stats.frames == 4
     assert renderer.rasterized == 4
-    assert entry.video_path.suffix == ".avi"
-    assert entry.metadata["output_codec"] == "png"
+    assert entry.video_path.suffix == ".mkv"
+    assert entry.metadata["output_codec"] == "h264"
+    assert entry.metadata["output_encoder"] == "libx264rgb"
     assert entry.metadata["output_audio"] is False
     assert entry.metadata["timestamp_error_max_seconds"] <= 0.00051
     assert entry.metadata["rendered_rgb_sha256"] == renderer.digest.hexdigest()
@@ -172,6 +178,85 @@ def test_generation_is_lossless_vfr_validated_and_cache_reuses_without_rasterizi
     assert all(reference() is None for reference in renderer.raster_refs)
     entry.video_path.write_bytes(b"corrupt output")
     assert cache.lookup(identity) is None
+
+
+def test_matching_png_cache_is_repacked_losslessly_without_rasterizing(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    legacy_settings = _settings()
+    legacy_settings["video"] = {
+        "container": "avi", "codec": "png", "pixel_format": "rgb24", "audio": False,
+    }
+    legacy_identity = cache.identify(vfr_video, legacy_settings)
+    legacy_path = legacy_identity.source_directory / f"{legacy_identity.key}.avi"
+    legacy_path.parent.mkdir(parents=True)
+    legacy_metadata_path = legacy_identity.source_directory / f"{legacy_identity.key}.json"
+
+    import av
+
+    output = av.open(str(legacy_path), mode="w", format="avi")
+    stream = output.add_stream("png", rate=1000)
+    stream.codec_context.width = 32
+    stream.codec_context.height = 24
+    stream.codec_context.pix_fmt = "rgb24"
+    stream.time_base = Fraction(1, 1000)
+    first_timestamp = None
+    frame_digest = hashlib.sha256()
+    with VideoSource(vfr_video) as source:
+        for source_frame in source:
+            if first_timestamp is None:
+                first_timestamp = source_frame.timestamp
+            frame_digest.update(source_frame.image.tobytes())
+            frame = av.VideoFrame.from_image(source_frame.image)
+            frame.pts = round((source_frame.timestamp - first_timestamp) * 1000)
+            frame.time_base = Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+    for packet in stream.encode():
+        output.mux(packet)
+    output.close()
+    legacy_stat = legacy_path.stat()
+    legacy_metadata_path.write_text(json.dumps({
+        "complete": True,
+        "cache_key": legacy_identity.key,
+        "source_path": str(vfr_video.resolve()),
+        "source_sha256": legacy_identity.source_sha256,
+        "settings": legacy_identity.settings,
+        "output_resolution": [32, 24],
+        "output_container": "avi",
+        "output_codec": "png",
+        "output_pixel_format": "rgb24",
+        "output_bytes": legacy_stat.st_size,
+        "output_mtime_ns": legacy_stat.st_mtime_ns,
+        "output_frame_count": 4,
+        "timestamp_origin": first_timestamp,
+        "timestamp_error_max_seconds": 0.0,
+        "output_duration": 0.5,
+        "rendered_rgb_sha256": frame_digest.hexdigest(),
+        "ai_guidance_metrics": {"enabled": False},
+    }), encoding="utf-8")
+
+    identity = cache.identify(vfr_video, _settings())
+    legacy = cache.find_legacy_lossless_entry(identity)
+    assert legacy is not None
+    entry, stats, was_hit = repack_legacy_cache(cache, identity, legacy)
+
+    assert was_hit is False
+    assert stats.frames == 4
+    assert entry.video_path.suffix == ".mkv"
+    assert entry.metadata["migrated_from_format"] == "png/avi"
+    assert not legacy_path.exists()
+    assert not legacy_metadata_path.exists()
+    assert cache.lookup(identity) is not None
+    with VideoSource(vfr_video) as original, VideoSource(entry.video_path) as repacked:
+        original_frames, repacked_frames = list(original), list(repacked)
+    assert [frame.timestamp for frame in repacked_frames] == pytest.approx(
+        [frame.timestamp for frame in original_frames], abs=0.00051
+    )
+    assert [frame.image.tobytes() for frame in repacked_frames] == [
+        frame.image.tobytes() for frame in original_frames
+    ]
 
 
 def test_invalid_metadata_and_corrupted_output_are_cache_misses(

@@ -151,6 +151,7 @@ def _encode_video(
     codec: str,
     container_format: str,
     pixel_format: str,
+    codec_options: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     started = time.perf_counter()
     cpu_started = time.process_time()
@@ -160,6 +161,8 @@ def _encode_video(
     stream = output.add_stream(codec, rate=1000)
     stream.codec_context.width, stream.codec_context.height = frames[0].size
     stream.codec_context.pix_fmt = pixel_format
+    if codec_options is not None:
+        stream.codec_context.options = codec_options
     stream.time_base = Fraction(1, 1000)
     for image, pts in zip(frames, timestamps):
         frame = av.VideoFrame.from_image(image)
@@ -187,11 +190,13 @@ def benchmark_video_format(
     container_format: str,
     pixel_format: str,
     suffix: str,
+    codec_options: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     path = temporary / f"{name}{suffix}"
     values = _encode_video(
         path, frames, timestamps, codec=codec,
         container_format=container_format, pixel_format=pixel_format,
+        codec_options=codec_options,
     )
     decode_started = time.perf_counter()
     cpu_started = time.process_time()
@@ -274,14 +279,17 @@ def benchmark_png_sequence(
 
 
 def compare_actual_cache_formats(cache_video: Path, frame_limit: int) -> dict[str, Any]:
-    """Compare FFV1 and PNG-frame storage on the real cached ASCII pixels."""
+    """Compare lossless FFV1, H.264 RGB, PNG, and PNG sequences on real pixels."""
     from video_source import VideoSource
 
     with VideoSource(cache_video) as source:
         source_metadata = source.metadata
         resolution = (source_metadata.width, source_metadata.height)
 
-    def encode_video(name: str, codec: str, container_format: str, pixel_format: str, suffix: str):
+    def encode_video(
+        name: str, codec: str, container_format: str, pixel_format: str,
+        suffix: str, codec_options: dict[str, str] | None = None,
+    ):
         temporary = tempfile.TemporaryDirectory(prefix=f"ascii-cache-{name}-")
         output_path = Path(temporary.name) / f"sample{suffix}"
         started, cpu_started = time.perf_counter(), time.process_time()
@@ -289,6 +297,8 @@ def compare_actual_cache_formats(cache_video: Path, frame_limit: int) -> dict[st
         stream = output.add_stream(codec, rate=1000)
         stream.codec_context.width, stream.codec_context.height = resolution
         stream.codec_context.pix_fmt = pixel_format
+        if codec_options is not None:
+            stream.codec_context.options = codec_options
         stream.time_base = Fraction(1, 1000)
         count = 0
         first_timestamp = None
@@ -367,6 +377,10 @@ def compare_actual_cache_formats(cache_video: Path, frame_limit: int) -> dict[st
         temporary.cleanup()
         return result
 
+    h264rgb = encode_video(
+        "h264rgb_lossless", "libx264rgb", "matroska", "rgb24", ".mkv",
+        {"crf": "0", "preset": "ultrafast"},
+    )
     ffv1 = encode_video("ffv1_mkv", "ffv1", "matroska", "bgr0", ".mkv")
     png_avi = encode_video("png_avi", "png", "avi", "rgb24", ".avi")
 
@@ -442,7 +456,7 @@ def compare_actual_cache_formats(cache_video: Path, frame_limit: int) -> dict[st
         "source_container_size_bytes": cache_video.stat().st_size,
         "sample_frame_count": ffv1["frames"],
         "method": "first N actual raster frames streamed without frame accumulation; encoding includes cache-source decode",
-        "results": [ffv1, png_avi, png_sequence],
+        "results": [h264rgb, ffv1, png_avi, png_sequence],
     }
 
 
@@ -454,6 +468,11 @@ def benchmark_codecs(frame_count: int) -> dict[str, Any]:
     results = []
     with tempfile.TemporaryDirectory(prefix="ascii-cache-codec-") as directory:
         temporary = Path(directory)
+        results.append(benchmark_video_format(
+            "h264rgb_lossless_mkv", frames, timestamps, temporary,
+            codec="libx264rgb", container_format="matroska", pixel_format="rgb24",
+            suffix=".mkv", codec_options={"crf": "0", "preset": "ultrafast"},
+        ))
         results.append(benchmark_video_format(
             "ffv1_mkv", frames, timestamps, temporary,
             codec="ffv1", container_format="matroska", pixel_format="bgr0", suffix=".mkv",

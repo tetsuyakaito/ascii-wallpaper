@@ -1,8 +1,8 @@
 # Persistent pre-rendered video playback
 
-Video wallpaper mode now converts each source frame once, stores the finished
-1920×1080 raster video in the user's cache, and reuses it on later launches.
-Image wallpaper mode and `preview.py` retain their existing paths.
+Video wallpaper mode converts each source frame once, stores the finished
+1920×1080 raster video as lossless RGB H.264 in Matroska, and reuses it on later
+launches. Image wallpaper mode and `preview.py` retain their existing paths.
 
 ## Use
 
@@ -34,12 +34,13 @@ setting creates a different cache key.
 ## First render and cache playback
 
 On a miss, the engine calibrates the printable ASCII glyph atlas once, decodes
-the source incrementally, runs the existing converter, structure-tensor and
-optional optical-flow analysis, matches glyphs and colors, rasterizes with the
-same Pygame font renderer, and encodes each finished RGB frame. The output
-grid is calculated for 1920×1080; manual `--width` remains available. Source
-timestamps are normalized to the first frame and written with a 1 ms AVI time
-base. Audio is omitted.
+the source incrementally, runs structure-tensor and optional optical-flow
+analysis, matches glyphs and colors against the original frame, rasterizes
+with the same Pygame font renderer, and encodes each finished RGB frame. The
+final matcher no longer builds a temporary brightness/color grid that it
+immediately replaces. The output grid is calculated for 1920×1080; manual
+`--width` remains available. Source timestamps are normalized to the first
+frame and written with a 1 ms Matroska time base. Audio is omitted.
 
 With `GEMINI_API_KEY` set, and OpenCV available, first generation follows the
 project's existing automatic Gemini opt-in. Guidance runs asynchronously and
@@ -67,37 +68,48 @@ speed, pause/restart controls, and late-frame dropping. It never invokes
 
 ## Format selection
 
-PyAV 19.1.0 on this machine supports FFV1 in Matroska (`bgr0`), PNG in AVI
-(`rgb24`), and PNG image files. Lossless round-trips were measured; no H.264 or
-H.265 fallback is used.
+The cache now uses `libx264rgb` at CRF 0 in Matroska (`.mkv`). This is lossless
+RGB: it avoids chroma subsampling and every decoded raster pixel matches the
+frame sent to the encoder. Matroska retained the tested variable timestamps
+with 0 ms maximum error.
 
-The table below uses the first 90 actual 1920×1080 raster frames generated
-from `samples/vid1.mp4`. Every format reproduced the RGB pixels exactly and
-kept timestamps with 0 ms maximum error. Encoding time includes reading the
-existing cache frames. PNG sequence output includes a JSON-lines timestamp
-manifest.
+This comparison uses the first 90 actual 1920×1080 cached frames from
+`samples/vid1.mp4`; encode timing includes reading the old cache. All formats
+produced exact pixels and 0 ms maximum timestamp error.
 
-| Storage | Size for 90 frames | Encode throughput | Decode throughput | Notes |
-| --- | ---: | ---: | ---: | --- |
-| FFV1/MKV | 175,754,014 bytes | 36.6 FPS | 125.1 FPS | Fast, one file, larger output |
-| PNG/AVI | 148,486,610 bytes | 10.3 FPS | 58.9 FPS | One file, VFR PTS, selected |
-| PNG sequence | 133,296,167 bytes | 15.9 FPS | 86.2 FPS | Smallest here, but many files and separate timestamp manifest |
+| Storage | Size for 90 frames | Encode throughput | Decode throughput |
+| --- | ---: | ---: | ---: |
+| Lossless H.264 RGB/MKV | 20,873,928 bytes | 40.8 FPS | 287.8 FPS |
+| FFV1/MKV | 175,754,014 bytes | 34.9 FPS | 119.4 FPS |
+| PNG/AVI | 148,486,610 bytes | 10.1 FPS | 57.0 FPS |
+| PNG sequence | 133,296,167 bytes | 15.7 FPS | 85.1 FPS |
 
-The full 393-frame cache is 648,590,158 bytes (about 618.5 MiB). PNG/AVI was
-selected because it keeps a single timestamped video file, passed the same
-lossless checks, and its complete cache decoded at 48.8 FPS on this machine,
-above the 30 FPS source rate. PNG sequences were about 10% smaller for the
-sampled frames, but create one file per frame and need a custom sequence
-playback source. FFV1 was faster to encode/decode in the 90-frame actual-raster
-comparison, but used about 18% more disk space than PNG/AVI. Format results
-depend strongly on frame content.
+On these rendered frames, H.264 RGB is about 86% smaller than PNG/AVI and
+encodes about four times faster. This replaces the earlier 648,590,158-byte
+(618.5 MiB) PNG/AVI cache format. A full replacement cache has not yet been
+built, so its total size is not claimed here; compression varies with content.
+
+A separate 30-frame first-generation comparison used the same source excerpt,
+automatic 190×56 grid, font, colors, and 1920×1080 target. It measured 14.53 s
+and 49,404,392 bytes before optimization, versus 10.24 s and 11,342,207 bytes
+after optimization: about 30% faster and 77% smaller for that excerpt. Color
+fitting fell from 2.34 s to 1.17 s, encoding from 2.68 s to 0.20 s, and full
+output validation from 0.79 s to 0.39 s. The generated rasters were pixel
+identical (mean absolute RGB difference 0.0, matching SHA-256); the lossless
+cache decodes byte-exactly to those rasters.
+
+Glyph matching remains the largest stage at 4.87 s for that 30-frame excerpt.
+An explicit `--width 700` on this Full HD display creates roughly 13.6 times
+the cells of the automatic 190×56 grid and can make matching much slower.
+Omitting `--width` uses the font/display-derived grid; the raster remains
+1920×1080.
 
 The repeatable benchmark is:
 
 ```sh
 .venv/bin/python benchmarks/benchmark_video_cache.py
 .venv/bin/python benchmarks/benchmark_video_cache.py \
-  --compare-cache ~/.cache/ascii-wallpaper/pre-rendered/<source>/<key>.avi \
+  --compare-cache ~/.cache/ascii-wallpaper/pre-rendered/<source>/<key>.mkv \
   --json output/video_cache/codec_comparison.json
 .venv/bin/python benchmarks/benchmark_video_cache.py \
   --source samples/vid1.mp4 --persist-cache \
@@ -112,9 +124,10 @@ codec files and temporary caches are removed when each benchmark finishes.
 ## Measurements on `samples/vid1.mp4`
 
 The source is 736×414, 30 FPS, and 13.1 seconds. With DejaVu Sans Mono 16 px,
-the automatic output grid was 190×56 cells. The first complete cache build
-processed 393 frames in 179.8 seconds including glyph calibration, RGB/timing
-validation, and writing metadata. Stage measurements were:
+the automatic output grid was 190×56 cells. The original PNG/AVI cache build
+was a historical baseline: it processed 393 frames in 179.8 seconds including
+glyph calibration, full RGB/timing validation, and metadata. Stage measurements
+were:
 
 | Stage | Total time |
 | --- | ---: |
@@ -127,36 +140,40 @@ validation, and writing metadata. Stage measurements were:
 | PNG encoding | 33.63 s |
 | Full output validation | 8.62 s |
 
-The maximum timestamp error was 0.333 ms. On the subsequent decoder-only
-measurement, all 393 cached frames read in 8.06 seconds (48.8 FPS), using
-9.48 seconds of process CPU time. Peak sampled RSS was 155,664,384 bytes
-(148.4 MiB) for the cache-hit benchmark process, including the Pygame renderer
-and decoder. This benchmark did not present frames through GTK or measure
-compositor latency; it is a cache decode throughput measurement, not a claim
-that the desktop displays 48.8 FPS.
+The historical cache's maximum timestamp error was 0.333 ms. Its decoder-only
+measurement read all 393 frames in 8.06 seconds (48.8 FPS). The current H.264
+RGB cache measured 287.8 FPS decoding 90 actual frames in the codec comparison.
+Both numbers exclude GTK presentation and compositor latency; they are decoder
+throughput measurements, not claims about desktop display FPS.
 
-A separate 30-frame excerpt from the same source measured the complete
-1920×1080 first-render path at 13.75 seconds and a sampled process peak of
-264,028,160 bytes (251.7 MiB), 200,478,720 bytes above its 63.5 MB baseline.
-This excerpt measurement is the observed first-build memory peak; the complete
-13.1-second run was not RSS-sampled at frame cadence.
+A separate 30-frame excerpt from the same source measured 10.24 seconds for the
+optimized 1920×1080 first-render path, including calibration. Its sampled peak
+RSS was 353,619,968 bytes (337.4 MiB), with bounded frame processing. A separate
+historical PNG/AVI excerpt took 14.53 seconds and peaked at 244,592,640 bytes
+(233.3 MiB). Peak RSS increased in the measured optimized run; cache generation
+still holds only the current source frame and raster frame rather than the
+whole video.
 
 For context, the prior warmed live-render benchmark of the same source at this
 grid measured 2.65 FPS, 298 dropped frames over the 30-frame comparison run,
-and 387 ms mean playback latency. The cache removes the expensive conversion
-path on repeat launches. First-time generation remains expensive and the
-measured cache is large; use `--clear-cache` to reclaim its space. No display
-resolution is silently reduced.
+and 387 ms mean playback latency. A cache hit removes conversion from repeat
+launches. First-time glyph matching remains the largest generation cost. The
+cache format changed from `.avi` to `.mkv`. An exact-settings legacy PNG/AVI
+entry is repacked from its already-rendered frames on the next normal launch;
+conversion and glyph matching are skipped. The old pair is removed only after
+the replacement has passed frame, RGB-pixel, timestamp, and metadata checks.
+Other settings variants remain until used or cleared. `--rebuild-cache` skips
+this migration and performs a fresh raster render. No display resolution is
+silently reduced.
 
 ## Visual verification
 
-The original first frame, live Pygame raster, and decoded cache frame were
-generated from the same source, font, 190×56 grid, color settings, and
-1920×1080 target. The live and cache raster pixels matched exactly (mean RGB
-difference 0). The side-by-side of source and ASCII shows the two figures and
-weapon silhouette remain readable; the current renderer's repetitive dense
-glyph texture is still present. This feature preserves the existing visual
-output rather than improving glyph quality.
+The original first frame, previous PNG cache, and optimized matcher output were
+generated from the same source, font, 190×56 grid, colors, and 1920×1080 target.
+The old/new raster comparison is pixel-identical (mean absolute RGB difference
+0.0); the side-by-side is under
+`output/video_cache/optimization/first_frame_before_after_final.png`. The new
+H.264 cache was separately verified pixel-exact against the optimized rasters.
 
 Files are under `output/video_cache/visual/`:
 
@@ -167,6 +184,10 @@ Files are under `output/video_cache/visual/`:
 - `live_vs_cached.png`
 - `comparison.json`
 
+The optimization reports are under `output/video_cache/optimization/`:
+`render_before.json`, `render_after.json`, `render_comparison.json`, and
+`actual_codec_comparison.json`.
+
 The complete measured reports are `output/video_cache/vid1_benchmark.json`,
 `output/video_cache/vid1_cache_hit_benchmark.json`,
 `output/video_cache/actual_cache_codec_comparison_final.json`, and
@@ -174,14 +195,18 @@ The complete measured reports are `output/video_cache/vid1_benchmark.json`,
 
 ## Limitations
 
-- The actual sample cache is approximately 618.5 MiB for 13.1 seconds. Longer
-  clips can use substantial disk space.
-- First-time Full HD conversion took about three minutes on this machine.
+- The old PNG/AVI sample cache is approximately 618.5 MiB for 13.1 seconds. An
+  exact-settings cache is replaced by a validated H.264 cache on the next
+  normal launch; unrelated resolution/color/AI variants remain until used or
+  cleared. New H.264 caches were 86% smaller in the 90-frame codec comparison;
+  longer-clip size varies with rendered content.
+- Glyph matching remains CPU-intensive, especially with manual widths well
+  above the automatic display-derived grid.
 - Cache decode throughput excludes GTK pixbuf presentation and compositor
   scheduling; display FPS and latency were not measured in a live desktop.
-- AVI stores timestamps at millisecond precision. Sources with timestamps that
+- Matroska stores timestamps at millisecond precision. Sources with timestamps that
   collide after millisecond rounding are rejected instead of silently altered.
 - AI guidance is optional and only runs during an AI-enabled cache build; cache
   playback never calls Gemini.
-- PNG/AVI, FFV1, and PNG sequence performance varies with source raster detail,
-  color entropy, CPU, and storage.
+- Lossless H.264 RGB, FFV1, PNG/AVI, and PNG sequence performance varies with
+  source raster detail, color entropy, CPU, and storage.

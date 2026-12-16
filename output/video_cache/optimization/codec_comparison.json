@@ -1,0 +1,162 @@
+{
+  "actual_cache_codec_comparison": {
+    "method": "first N actual raster frames streamed without frame accumulation; encoding includes cache-source decode",
+    "results": [
+      {
+        "bytes": 20873928,
+        "decode_cpu_seconds": 1.240316935000001,
+        "decode_fps": 287.8375564585994,
+        "decode_seconds": 0.31267636199845583,
+        "encode_cpu_seconds": 4.627772786,
+        "encode_fps": 40.766347044604366,
+        "encode_seconds_including_source_decode": 2.207703326999763,
+        "format": "h264rgb_lossless",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 3.6411043160000007,
+        "round_trip_decode_fps": 39.99732766304745,
+        "round_trip_decode_seconds": 2.250150328996824
+      },
+      {
+        "bytes": 175754014,
+        "decode_cpu_seconds": 6.057325623999997,
+        "decode_fps": 119.40657448006495,
+        "decode_seconds": 0.7537273419984558,
+        "encode_cpu_seconds": 7.986556950000001,
+        "encode_fps": 34.863355163498866,
+        "encode_seconds_including_source_decode": 2.5815071319993876,
+        "format": "ffv1_mkv",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 8.153287488,
+        "round_trip_decode_fps": 32.80478306945979,
+        "round_trip_decode_seconds": 2.743502367000474
+      },
+      {
+        "bytes": 148486610,
+        "decode_cpu_seconds": 1.5722543349999967,
+        "decode_fps": 56.98129094327279,
+        "decode_seconds": 1.5794657950027613,
+        "encode_cpu_seconds": 8.860125234999998,
+        "encode_fps": 10.112570223806141,
+        "encode_seconds_including_source_decode": 8.899814587999572,
+        "format": "png_avi",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 3.583472029999996,
+        "round_trip_decode_fps": 24.99332025745226,
+        "round_trip_decode_seconds": 3.6009621400007745
+      },
+      {
+        "bytes": 133296167,
+        "decode_cpu_seconds": 1.0517903739999994,
+        "decode_fps": 85.13515399157657,
+        "decode_seconds": 1.0571426229980716,
+        "encode_cpu_seconds": 5.7216755000000035,
+        "encode_fps": 15.656775605497403,
+        "encode_seconds": 5.74831001399798,
+        "format": "png_sequence",
+        "frames": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "resolution": [
+          1920,
+          1080
+        ],
+        "round_trip_decode_cpu_seconds": 3.128630409000003,
+        "round_trip_decode_seconds": 3.1446448319984484
+      }
+    ],
+    "sample_frame_count": 90,
+    "source_cache_video": "/home/tetsu/.cache/ascii-wallpaper/pre-rendered/41323e3b35196ba69260bce0e1f4bdc3/250fd1274d92de2369e5264f308a910718274bbf405c0698c97871c5132085b8.avi",
+    "source_codec": "png",
+    "source_container_size_bytes": 648590158
+  },
+  "codec_comparison": {
+    "input": {
+      "content": "synthetic colored glyph raster",
+      "frames": 90,
+      "generation_timed": false,
+      "height": 360,
+      "width": 640
+    },
+    "process_memory": {
+      "baseline_rss_bytes": 46616576,
+      "peak_increase_bytes": 125161472,
+      "peak_rss_bytes": 171778048
+    },
+    "results": [
+      {
+        "bytes": 21743019,
+        "decode_cpu_seconds": 0.2897457630000001,
+        "decode_fps": 685.7124153461615,
+        "decode_seconds": 0.13124129100106074,
+        "encode_cpu_seconds": 0.22674723600000002,
+        "encode_fps": 835.3180412617039,
+        "encode_seconds": 0.10774339300041902,
+        "format": "h264rgb_lossless_mkv",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      },
+      {
+        "bytes": 18619744,
+        "decode_cpu_seconds": 0.4763474539999999,
+        "decode_fps": 557.7150316085041,
+        "decode_seconds": 0.1613642889969924,
+        "encode_cpu_seconds": 0.472383647,
+        "encode_fps": 644.3716417580408,
+        "encode_seconds": 0.13967095099724247,
+        "format": "ffv1_mkv",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      },
+      {
+        "bytes": 1176156,
+        "decode_cpu_seconds": 0.1379206690000001,
+        "decode_fps": 650.3840514233902,
+        "decode_seconds": 0.13837517800129717,
+        "encode_cpu_seconds": 0.23125063800000012,
+        "encode_fps": 388.0934047328575,
+        "encode_seconds": 0.23190293600055156,
+        "format": "png_avi",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      },
+      {
+        "bytes": 2271453,
+        "decode_cpu_seconds": 0.1415738609999999,
+        "decode_fps": 634.5052902264081,
+        "decode_seconds": 0.14184278899847413,
+        "encode_cpu_seconds": 0.29031181900000025,
+        "encode_fps": 309.3346515451198,
+        "encode_seconds": 0.2909470360027626,
+        "format": "png_sequence",
+        "frame_count": 90,
+        "max_timestamp_error_ms": 0.0,
+        "pixel_exact": true,
+        "pixel_sha256": "05d6f34eef897a487691934e772855c6f4b8904c8f990dc1e7867b8e3514525b"
+      }
+    ]
+  }
+}

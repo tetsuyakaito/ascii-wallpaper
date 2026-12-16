@@ -29,6 +29,7 @@ from video_cache import (
     VideoCacheError,
     build_pre_rendered_video,
     make_render_settings,
+    repack_legacy_cache,
 )
 
 
@@ -309,12 +310,35 @@ def _run_cached_video(
     )
     identity = cache.identify(args.source, settings)
     entry = None if args.rebuild_cache else cache.lookup(identity)
+    if entry is None and not args.rebuild_cache:
+        legacy_entry = cache.find_legacy_lossless_entry(identity)
+        if legacy_entry is not None:
+            try:
+                entry, repack_stats, was_cache_hit = repack_legacy_cache(
+                    cache, identity, legacy_entry
+                )
+            except VideoCacheError as error:
+                print(
+                    f"Could not losslessly repack the previous raster cache ({error}); "
+                    "rendering from the source video instead.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                entry = None
+            else:
+                if not was_cache_hit:
+                    print(
+                        f"Compressed the existing raster cache without ASCII re-rendering "
+                        f"in {repack_stats.elapsed_seconds:.1f}s; "
+                        f"new size {repack_stats.output_bytes / (1024 * 1024):.1f} MiB.",
+                        flush=True,
+                    )
 
     if entry is None:
         print(
             f"Pre-rendering {source_width}×{source_height} video "
             f"to {PRE_RENDER_RESOLUTION[0]}×{PRE_RENDER_RESOLUTION[1]} "
-            f"({grid[0]}×{grid[1]} ASCII cells), lossless PNG/AVI. "
+            f"({grid[0]}×{grid[1]} ASCII cells), lossless H.264 RGB/MKV. "
             + (
                 "Gemini guidance will be sampled asynchronously for this build."
                 if settings["ai_guidance"] else

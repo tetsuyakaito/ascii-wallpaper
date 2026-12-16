@@ -991,31 +991,32 @@ measurements, and limitations.
 
 ## 19. Persistent pre-rendered video playback (2026-12-15)
 
-Video inputs now default to a persistent, lossless Full HD raster cache;
-`--rebuild-cache`, `--live`, and `--clear-cache` are available. Static image
-playback remains on its existing animation path. A cache hit bypasses glyph
-calibration, conversion, direction analysis, color fitting, and Gemini worker
-creation; it decodes cached PNG/AVI frames incrementally on the existing GTK
-wallpaper surface. Optional Gemini guidance is sampled only during a cache
-build when the existing key-based opt-in is enabled, and AI mode/model are
-part of the cache key.
+Video inputs default to a persistent, lossless RGB H.264 Matroska cache;
+`--rebuild-cache`, `--live`, and `--clear-cache` are available. Video playback
+loops by default; `--no-loop` plays once. Static image playback remains on its
+existing animation path. A cache hit decodes cached `.mkv` frames
+incrementally, bypassing glyph calibration, conversion, direction analysis,
+color fitting, and Gemini worker creation. Optional Gemini guidance is sampled
+only during cache generation when the existing key-based opt-in is enabled.
 
-FFV1/MKV, PNG/AVI and PNG frame sequences were round-trip tested. On 90 actual
-1920×1080 raster frames, each format was pixel-exact with 0 ms timestamp error.
-The selected single-file PNG/AVI cache preserves millisecond source PTS and
-decoded the complete 393-frame sample at 48.8 FPS. Its full cache is
-648,590,158 bytes for `samples/vid1.mp4` (736×414, 30 FPS, 13.1 s). First
-generation took 179.8 s including calibration and full output validation;
-the largest measured stage was glyph matching (58.55 s), then PNG encoding
-(33.63 s) and color fitting (29.26 s). A separate 30-frame Full HD build
-sample peaked at 264,028,160 bytes RSS. GTK presentation/compositor latency was
-not benchmarked.
+Codec comparison on 90 actual 1920×1080 frames showed lossless H.264 RGB/MKV
+at 20,873,928 bytes, versus PNG/AVI at 148,486,610 bytes. Both preserved RGB
+pixels and source timestamps exactly; H.264 RGB was about 86% smaller and
+encoded about four times faster. The new cache uses CRF 0 and `ultrafast`.
 
-First-frame live rendering and cache decoding were compared using the same
-font, settings, grid, and decoded frame. The 1920×1080 RGB buffers matched
-exactly. The source/ASCII and live/cache comparison images are under
-`output/video_cache/visual/`; codec, complete-build, cache-hit, and short
-memory measurements are under `output/video_cache/`. Cache storage can be
-large; `--clear-cache` removes generated variants for one source. See
-`docs/persistent_video_cache.md` for reproducible commands, measurements,
-timing behavior, and limitations.
+The per-cell path now skips a redundant brightness/color conversion before
+font-atlas matching, and selected-cell color fitting is vectorized. On the same
+30-frame Full HD excerpt at the automatic 190×56 grid, generation fell from
+14.53 s to 10.24 s (30% faster); output size fell from 49,404,392 to 11,342,207
+bytes (77% smaller). The old and new generated raster pixels were identical.
+The complete optimized 393-frame generation and cache size have not yet been
+measured. Manual `--width 700` creates about 13.6× the automatic grid's cells
+and remains much slower; omitting `--width` uses the active font/display grid.
+
+An exact-settings PNG/AVI cache is repacked losslessly on the next normal launch
+without re-running ASCII conversion; its old file is removed after validation.
+Other prior per-width/color/AI variants remain until used or cleared. The
+XDG cache may therefore retain variants for other settings; `--clear-cache`
+removes completed entries for the selected source. Benchmarks and first-frame
+comparison are under `output/video_cache/optimization/`. See
+`docs/persistent_video_cache.md` for measurements and limitations.

@@ -372,7 +372,7 @@ def _match_with_numpy(
                 * glyph_coherence[None, :] * direction_error
             )
 
-        row_output: list[converter.RenderedCell] = []
+        selected_indices: list[int] = []
         previous_character = None
         for x in range(width):
             row_scores = scores[x]
@@ -401,34 +401,48 @@ def _match_with_numpy(
                 if alternative is not None:
                     selected_index = alternative
 
+            selected_indices.append(selected_index)
+            previous_character = entries[selected_index].character
+
+        if color_mode == "monochrome":
+            fitted_colors = None
+        else:
+            color_started = time.perf_counter()
+            selected = selected_indices
+            selected_masks = masks_full[selected]
+            full_difference = full_patches - background_array
+            full_dot = (
+                full_difference * selected_masks[:, :, None]
+            ).sum(axis=1)
+            fitted_denominators = full_denominators[selected]
+            fitted_adjustments = np.divide(
+                full_dot.astype(np.float64),
+                fitted_denominators[:, None].astype(np.float64),
+                out=np.zeros_like(full_dot, dtype=np.float64),
+                where=fitted_denominators[:, None] > 1e-8,
+            )
+            fitted_colors = np.rint(
+                np.clip(background_array[None, :] + fitted_adjustments, 0.0, 255.0)
+            ).astype(np.uint8)
+            color_reconstruction_seconds += time.perf_counter() - color_started
+
+        row_output: list[converter.RenderedCell] = []
+        for x, selected_index in enumerate(selected_indices):
             entry = entries[selected_index]
-            if color_mode == "monochrome":
+            if fitted_colors is None:
                 foreground = monochrome
             else:
-                color_started = time.perf_counter()
-                full_difference = full_patches[x] - background_array
-                selected_mask = masks_full[selected_index]
-                full_dot = (full_difference * selected_mask[:, None]).sum(axis=0)
-                denominator = float(full_denominators[selected_index])
-                if denominator <= 1e-8:
-                    fitted_color = background
-                else:
-                    fitted_color = tuple(
-                        max(0, min(255, round(background[channel] + float(full_dot[channel]) / denominator)))
-                        for channel in range(3)
-                    )
+                fitted_color = tuple(int(channel) for channel in fitted_colors[x])
                 foreground = (
                     quantize_rgb(fitted_color)
                     if color_mode == "256color" and quantize_rgb is not None
                     else fitted_color
                 )
-                color_reconstruction_seconds += time.perf_counter() - color_started
             row_output.append(replace(
                 cells[y][x], character=entry.character,
                 red=foreground[0], green=foreground[1], blue=foreground[2],
                 background=None,
             ))
-            previous_character = entry.character
         output.append(row_output)
     timing["color_reconstruction_ms"] = color_reconstruction_seconds * 1000
     return output

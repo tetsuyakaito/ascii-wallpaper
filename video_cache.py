@@ -30,12 +30,14 @@ from video_source import VideoSource, VideoSourceError
 
 PRE_RENDER_RESOLUTION = (1920, 1080)
 CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v1"
-# PNG-in-AVI was selected after the lossless codec comparison: it remains a
-# single timestamped video file and was much smaller than FFV1/MKV on glyphs.
-VIDEO_CODEC = "png"
-VIDEO_CONTAINER = "avi"
+# RGB H.264 at CRF 0 is lossless. It preserves rendered pixels while using
+# inter-frame compression, which is smaller and faster than PNG-in-AVI.
+VIDEO_ENCODER = "libx264rgb"
+VIDEO_CODEC = "h264"
+VIDEO_CONTAINER = "matroska"
 VIDEO_PIXEL_FORMAT = "rgb24"
-_CACHE_NAME = re.compile(r"^[a-f0-9]{64}\.avi$")
+VIDEO_SUFFIX = ".mkv"
+_CACHE_NAME = re.compile(r"^[a-f0-9]{64}\.(?:avi|mkv)$")
 
 
 class VideoCacheError(RuntimeError):
@@ -138,7 +140,7 @@ class PreRenderedVideoCache:
 
     def paths(self, identity: CacheIdentity) -> tuple[Path, Path]:
         return (
-            identity.source_directory / f"{identity.key}.avi",
+            identity.source_directory / f"{identity.key}{VIDEO_SUFFIX}",
             identity.source_directory / f"{identity.key}.json",
         )
 
@@ -183,6 +185,64 @@ class PreRenderedVideoCache:
             # Invalid/truncated codec data makes this a cache miss. A new
             # generation is written beside it and promoted only after checks.
             return None
+
+    def find_legacy_lossless_entry(self, identity: CacheIdentity) -> CacheEntry | None:
+        """Find an exact-settings PNG/AVI cache that can be losslessly repacked."""
+        current_settings = dict(identity.settings)
+        current_settings.pop("video", None)
+        expected_legacy_video = {
+            "container": "avi",
+            "codec": "png",
+            "pixel_format": "rgb24",
+            "audio": False,
+        }
+        if not identity.source_directory.is_dir():
+            return None
+        for metadata_path in identity.source_directory.glob("*.json"):
+            if not re.fullmatch(r"[a-f0-9]{64}\.json", metadata_path.name):
+                continue
+            try:
+                metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+                old_settings = dict(metadata.get("settings", {}))
+                old_video_settings = old_settings.pop("video", None)
+                video_path = metadata_path.with_suffix(".avi")
+                stat = video_path.stat()
+                if (
+                    metadata.get("complete") is not True
+                    or metadata.get("cache_key") != metadata_path.stem
+                    or metadata.get("source_path") != str(identity.source_path)
+                    or metadata.get("source_sha256") != identity.source_sha256
+                    or old_settings != current_settings
+                    or old_video_settings != expected_legacy_video
+                    or metadata.get("output_bytes") != stat.st_size
+                    or metadata.get("output_mtime_ns") != stat.st_mtime_ns
+                    or tuple(metadata.get("output_resolution", ()))
+                    != tuple(identity.settings.get("output_resolution", ()))
+                ):
+                    continue
+                import av
+
+                container = av.open(str(video_path), mode="r")
+                try:
+                    streams = container.streams.video
+                    if not streams:
+                        continue
+                    stream = streams[0]
+                    if (
+                        getattr(stream.codec_context, "name", None) != "png"
+                        or (int(stream.codec_context.width), int(stream.codec_context.height))
+                        != tuple(metadata["output_resolution"])
+                        or next(container.decode(stream), None) is None
+                    ):
+                        continue
+                finally:
+                    container.close()
+                return CacheEntry(video_path, metadata_path, metadata)
+            except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+                continue
+            except Exception:
+                continue
+        return None
 
     def clear_source(self, source_path: str | Path) -> tuple[int, int]:
         """Remove only this application's generated entries for one source."""
@@ -292,7 +352,9 @@ def make_render_settings(
         "video": {
             "container": VIDEO_CONTAINER,
             "codec": VIDEO_CODEC,
+            "encoder": VIDEO_ENCODER,
             "pixel_format": VIDEO_PIXEL_FORMAT,
+            "encoder_options": {"crf": "0", "preset": "ultrafast"},
             "audio": False,
         },
     }
@@ -316,6 +378,221 @@ def _atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
         temporary.unlink(missing_ok=True)
 
 
+def repack_legacy_cache(
+    cache: PreRenderedVideoCache,
+    identity: CacheIdentity,
+    legacy: CacheEntry,
+) -> tuple[CacheEntry, CacheBuildStats, bool]:
+    """Losslessly upgrade an identical PNG/AVI cache without ASCII rerendering.
+
+    The old raster and metadata are removed only after the new MKV has been
+    fully decoded, pixel/timestamp checked, and atomically committed.
+    """
+    try:
+        import av
+    except ImportError as error:
+        raise VideoCacheError("PyAV with libx264rgb is required to repack the cache.") from error
+
+    video_path, metadata_path = cache.paths(identity)
+    temporary_path = identity.source_directory / (
+        f"{identity.key}.tmp-{os.getpid()}-{uuid.uuid4().hex}{VIDEO_SUFFIX}"
+    )
+    started = time.perf_counter()
+    decode_seconds = encoding_seconds = validation_seconds = 0.0
+    frame_count = 0
+    max_timestamp_error = float(
+        legacy.metadata.get("timestamp_error_max_seconds", 0.0) or 0.0
+    )
+    first_timestamp: float | None = None
+    last_pts = -1
+    timestamp_digest = hashlib.sha256()
+    raster_digest = hashlib.sha256()
+    container = None
+
+    with cache.locked(identity):
+        existing = cache.lookup(identity)
+        if existing is not None:
+            empty = CacheBuildStats(
+                0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                existing.video_path.stat().st_size, 0, 0, 0, 0,
+            )
+            return existing, empty, True
+        try:
+            expected_resolution = tuple(identity.settings["output_resolution"])
+            if not legacy.video_path.is_file() or not legacy.metadata_path.is_file():
+                raise VideoCacheError("The old raster cache disappeared before repacking.")
+
+            container = av.open(str(temporary_path), mode="w", format=VIDEO_CONTAINER)
+            stream = container.add_stream(VIDEO_ENCODER, rate=1000)
+            stream.codec_context.width, stream.codec_context.height = expected_resolution
+            stream.codec_context.pix_fmt = VIDEO_PIXEL_FORMAT
+            stream.codec_context.options = {"crf": "0", "preset": "ultrafast"}
+            stream.time_base = Fraction(1, 1000)
+
+            with VideoSource(legacy.video_path) as source:
+                for source_frame in source:
+                    decoded_at = time.perf_counter()
+                    if first_timestamp is None:
+                        first_timestamp = source_frame.timestamp
+                    relative = source_frame.timestamp - first_timestamp
+                    if relative < 0:
+                        raise VideoCacheError("Legacy cache timestamps move backwards.")
+                    pts = round(relative * 1000)
+                    if pts <= last_pts:
+                        raise VideoCacheError(
+                            "Legacy cache timestamps cannot be represented at 1 ms precision."
+                        )
+                    max_timestamp_error = max(
+                        max_timestamp_error, abs(pts / 1000 - relative)
+                    )
+                    timestamp_digest.update(f"{relative:.9f}\n".encode("ascii"))
+                    image = source_frame.image.convert("RGB")
+                    if image.size != expected_resolution:
+                        raise VideoCacheError("Legacy cache frame dimensions do not match settings.")
+                    raster_digest.update(image.tobytes())
+                    decode_seconds += time.perf_counter() - decoded_at
+
+                    encode_started = time.perf_counter()
+                    encoded = av.VideoFrame.from_image(image)
+                    encoded.pts = pts
+                    encoded.time_base = Fraction(1, 1000)
+                    for packet in stream.encode(encoded):
+                        container.mux(packet)
+                    encoding_seconds += time.perf_counter() - encode_started
+                    frame_count += 1
+                    last_pts = pts
+            if not frame_count or first_timestamp is None:
+                raise VideoCacheError("Legacy raster cache has no decodable frames.")
+
+            encode_started = time.perf_counter()
+            for packet in stream.encode():
+                container.mux(packet)
+            encoding_seconds += time.perf_counter() - encode_started
+            container.close()
+            container = None
+
+            validation_started = time.perf_counter()
+            output_digest = hashlib.sha256()
+            validation_count = 0
+            with VideoSource(legacy.video_path) as source, VideoSource(temporary_path) as output:
+                source_origin = output_origin = None
+                while True:
+                    try:
+                        source_frame = next(source)
+                    except StopIteration:
+                        source_frame = None
+                    try:
+                        output_frame = next(output)
+                    except StopIteration:
+                        output_frame = None
+                    if source_frame is None or output_frame is None:
+                        if source_frame is not output_frame:
+                            raise VideoCacheError("Repacked cache frame count changed.")
+                        break
+                    if source_origin is None:
+                        source_origin = source_frame.timestamp
+                        output_origin = output_frame.timestamp
+                    source_pixels = source_frame.image.convert("RGB").tobytes()
+                    output_pixels = output_frame.image.convert("RGB").tobytes()
+                    if source_pixels != output_pixels:
+                        raise VideoCacheError("Repacked cache changed rendered RGB pixels.")
+                    output_digest.update(output_pixels)
+                    max_timestamp_error = max(
+                        max_timestamp_error,
+                        abs(
+                            (output_frame.timestamp - output_origin)
+                            - (source_frame.timestamp - source_origin)
+                        ),
+                    )
+                    validation_count += 1
+            validation_seconds = time.perf_counter() - validation_started
+            if validation_count != frame_count:
+                raise VideoCacheError("Repacked cache validation frame count changed.")
+            if output_digest.hexdigest() != raster_digest.hexdigest():
+                raise VideoCacheError("Repacked cache RGB digest does not match the old raster.")
+            if max_timestamp_error > 0.00051:
+                raise VideoCacheError("Repacked cache timestamp error exceeds 0.51 ms.")
+            if sha256_file(identity.source_path) != identity.source_sha256:
+                raise VideoCacheError("Source video changed while its cache was being repacked.")
+
+            with temporary_path.open("rb") as output_file:
+                os.fsync(output_file.fileno())
+            os.replace(temporary_path, video_path)
+            stat = video_path.stat()
+            old_ai = legacy.metadata.get("ai_guidance_metrics", {})
+            metrics = CacheBuildStats(
+                frames=frame_count,
+                elapsed_seconds=time.perf_counter() - started,
+                decode_seconds=decode_seconds,
+                conversion_seconds=0,
+                direction_seconds=0,
+                glyph_matching_seconds=0,
+                color_reconstruction_seconds=0,
+                rasterization_seconds=0,
+                encoding_seconds=encoding_seconds,
+                validation_seconds=validation_seconds,
+                output_bytes=stat.st_size,
+                timestamp_error_max_seconds=max_timestamp_error,
+                ai_requests=int(old_ai.get("requests", 0) or 0),
+                ai_guidance_updates=int(old_ai.get("updates_applied", 0) or 0),
+                ai_inference_seconds=float(old_ai.get("inference_seconds", 0.0) or 0.0),
+            )
+            metadata = {
+                "complete": True,
+                "cache_key": identity.key,
+                "source_path": str(identity.source_path),
+                "source_sha256": identity.source_sha256,
+                "source": legacy.metadata.get("source", {}),
+                "settings": identity.settings,
+                "output_resolution": list(expected_resolution),
+                "output_container": VIDEO_CONTAINER,
+                "output_codec": VIDEO_CODEC,
+                "output_encoder": VIDEO_ENCODER,
+                "output_pixel_format": VIDEO_PIXEL_FORMAT,
+                "output_audio": False,
+                "output_duration": legacy.metadata.get("output_duration"),
+                "output_frame_count": frame_count,
+                "timestamp_origin": legacy.metadata.get("timestamp_origin", first_timestamp),
+                "timestamp_time_base": [1, 1000],
+                "source_presentation_timestamps_sha256": legacy.metadata.get(
+                    "source_presentation_timestamps_sha256", timestamp_digest.hexdigest()
+                ),
+                "timestamp_error_max_seconds": max_timestamp_error,
+                "ai_guidance_metrics": old_ai,
+                "rendered_rgb_sha256": raster_digest.hexdigest(),
+                "output_sha256": sha256_file(video_path),
+                "output_bytes": stat.st_size,
+                "output_mtime_ns": stat.st_mtime_ns,
+                "migrated_from_cache_key": legacy.metadata.get("cache_key"),
+                "migrated_from_format": "png/avi",
+                "build_metrics": asdict(metrics),
+            }
+            _atomic_write_json(metadata_path, metadata)
+            entry = cache.lookup(identity)
+            if entry is None:
+                raise VideoCacheError("Repacked cache failed its post-commit lookup.")
+
+            # The equivalent new entry is now committed and pixel-verified.
+            # Remove only its obsolete source-format pair to reclaim disk.
+            try:
+                legacy.video_path.unlink(missing_ok=True)
+                legacy.metadata_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return entry, metrics, False
+        except VideoCacheError:
+            raise
+        except Exception as error:
+            raise VideoCacheError(f"Could not repack the old raster cache: {error}") from error
+        finally:
+            if container is not None:
+                try:
+                    container.close()
+                except Exception:
+                    pass
+            temporary_path.unlink(missing_ok=True)
+
+
 def _validate_encoded_video(
     temporary_path: Path,
     source_path: Path,
@@ -328,7 +605,9 @@ def _validate_encoded_video(
     try:
         import av
     except ImportError as error:
-        raise VideoCacheError("PyAV is required to create the lossless PNG video cache.") from error
+        raise VideoCacheError(
+            "PyAV with libx264rgb is required for lossless video caching."
+        ) from error
 
     output_digest = hashlib.sha256()
     count = 0
@@ -346,7 +625,7 @@ def _validate_encoded_video(
             codec_name = getattr(stream.codec_context, "name", None)
             if codec_name != VIDEO_CODEC:
                 raise VideoCacheError(
-                    f"Generated codec is {codec_name!r}; required lossless PNG frames."
+                    f"Generated codec is {codec_name!r}; required lossless H.264 RGB."
                 )
             dimensions = (int(stream.codec_context.width), int(stream.codec_context.height))
             if dimensions != expected_resolution:
@@ -390,10 +669,10 @@ def _validate_encoded_video(
             f"Generated frame count is {count}; expected {expected_frame_count}."
         )
     if output_digest.hexdigest() != expected_raster_sha256:
-        raise VideoCacheError("Decoded PNG-video pixels differ from the rendered RGB frames.")
+        raise VideoCacheError("Decoded video pixels differ from the rendered RGB frames.")
     if max_timestamp_error > 0.00051:
         raise VideoCacheError(
-            "AVI timestamp precision exceeded 0.51 ms; refusing to cache altered timing."
+            "Matroska timestamp precision exceeded 0.51 ms; refusing to cache altered timing."
         )
     return VIDEO_CODEC, max_timestamp_error
 
@@ -409,7 +688,7 @@ def build_pre_rendered_video(
     force: bool = False,
     progress: Callable[[int, float, float | None], None] | None = None,
 ) -> tuple[CacheEntry, CacheBuildStats, bool]:
-    """Render every source frame once and atomically commit the validated AVI.
+    """Render every source frame once and atomically commit the validated MKV.
 
     Returns (entry, stage metrics, cache_hit). Only one source frame, one ASCII
     grid, and one output raster are resident at a time.
@@ -418,7 +697,7 @@ def build_pre_rendered_video(
         import av
     except ImportError as error:
         raise VideoCacheError(
-            "PyAV is required for lossless PNG video caching. Install project requirements."
+            "PyAV with libx264rgb is required for lossless video caching."
         ) from error
 
     output_resolution = tuple(settings["output_resolution"])
@@ -439,7 +718,7 @@ def build_pre_rendered_video(
             return cached, empty, True
 
         temporary_path = identity.source_directory / (
-            f"{identity.key}.tmp-{os.getpid()}-{uuid.uuid4().hex}.avi"
+            f"{identity.key}.tmp-{os.getpid()}-{uuid.uuid4().hex}{VIDEO_SUFFIX}"
         )
         container = None
         started = time.perf_counter()
@@ -478,13 +757,13 @@ def build_pre_rendered_video(
                     "codec": metadata.codec,
                 }
                 container = av.open(str(temporary_path), mode="w", format=VIDEO_CONTAINER)
-                # Use a millisecond tick rate so AVI can retain source PTS
-                # values such as 33, 67, 100 ms instead of snapping to the
-                # nominal frame-rate grid.
-                stream = container.add_stream(VIDEO_CODEC, rate=1000)
+                # Millisecond PTS preserve variable source frame timing. RGB
+                # lossless H.264 avoids chroma subsampling and preserves pixels.
+                stream = container.add_stream(VIDEO_ENCODER, rate=1000)
                 stream.codec_context.width = output_resolution[0]
                 stream.codec_context.height = output_resolution[1]
                 stream.codec_context.pix_fmt = VIDEO_PIXEL_FORMAT
+                stream.codec_context.options = {"crf": "0", "preset": "ultrafast"}
                 stream.time_base = Fraction(1, 1000)
                 analyzer = VideoFrameAnalyzer(
                     output_width=output_width,
@@ -548,7 +827,7 @@ def build_pre_rendered_video(
                     pts = round(relative_timestamp * 1000)
                     if pts <= last_pts:
                         raise VideoCacheError(
-                            "Source timestamps are too close or non-monotonic for AVI's "
+                            "Source timestamps are too close or non-monotonic for the "
                             "millisecond time base; refusing to alter playback timing."
                         )
                     timestamp_error = abs(pts / 1000 - relative_timestamp)
@@ -699,6 +978,7 @@ def build_pre_rendered_video(
                 "output_resolution": list(output_resolution),
                     "output_container": VIDEO_CONTAINER,
                 "output_codec": codec,
+                    "output_encoder": VIDEO_ENCODER,
                 "output_pixel_format": VIDEO_PIXEL_FORMAT,
                 "output_audio": False,
                 "output_duration": source_info.get("duration"),
@@ -746,9 +1026,12 @@ __all__ = [
     "PreRenderedVideoCache",
     "VIDEO_CODEC",
     "VIDEO_CONTAINER",
+    "VIDEO_ENCODER",
     "VIDEO_PIXEL_FORMAT",
+    "VIDEO_SUFFIX",
     "VideoCacheError",
     "build_pre_rendered_video",
     "make_render_settings",
+    "repack_legacy_cache",
     "sha256_file",
 ]

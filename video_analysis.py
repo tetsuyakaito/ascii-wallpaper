@@ -481,6 +481,11 @@ class VideoFrameAnalyzer:
 
     def convert(self, image: Image.Image) -> list[list[converter.RenderedCell]]:
         conversion_started = time.perf_counter()
+        # When the calibrated matcher is active without directional profile
+        # preferences, the full matcher owns final glyph selection and color
+        # fitting. Keep the brightness grid for its existing tie preference,
+        # but skip a duplicate directional choice/color pass below.
+        direct_atlas_match = self.glyph_atlas is not None and not self.glyph_profiles
         cells = self.convert_frame(
             image,
             output_width=self.output_width,
@@ -511,28 +516,27 @@ class VideoFrameAnalyzer:
             if guidance is not None and (guidance.width != width or guidance.height != height):
                 guidance = None
             started = time.perf_counter()
-            output: list[list[converter.RenderedCell]] = []
-            current_chars: list[tuple[str, ...]] = []
-            for y, row in enumerate(cells):
-                rendered_row = []
-                chars = []
-                for x, cell in enumerate(row):
-                    prior = warped[y][x] if warped is not None else None
-                    if guidance is None:
-                        character = self._choose_character(cell, directions[y][x], prior)
-                    else:
-                        character = self._choose_character(
-                            cell, directions[y][x], prior,
-                            guidance.detail[y][x], guidance.glyph_family[y][x],
-                        )
-                    foreground, background = self._solve_colors(cell, character)
-                    rendered_row.append(replace(
-                        cell, character=character, red=foreground[0],
-                        green=foreground[1], blue=foreground[2], background=background,
-                    ))
-                    chars.append(character)
-                output.append(rendered_row)
-                current_chars.append(tuple(chars))
+            if direct_atlas_match:
+                output = cells
+            else:
+                output: list[list[converter.RenderedCell]] = []
+                for y, row in enumerate(cells):
+                    rendered_row = []
+                    for x, cell in enumerate(row):
+                        prior = warped[y][x] if warped is not None else None
+                        if guidance is None:
+                            character = self._choose_character(cell, directions[y][x], prior)
+                        else:
+                            character = self._choose_character(
+                                cell, directions[y][x], prior,
+                                guidance.detail[y][x], guidance.glyph_family[y][x],
+                            )
+                        foreground, background = self._solve_colors(cell, character)
+                        rendered_row.append(replace(
+                            cell, character=character, red=foreground[0],
+                            green=foreground[1], blue=foreground[2], background=background,
+                        ))
+                    output.append(rendered_row)
             row_processing_ms = (time.perf_counter() - started) * 1000
             self.analysis_ms += max(0.0, row_processing_ms - self.color_reconstruction_ms)
 
