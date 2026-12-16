@@ -12,6 +12,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import color_utils
 import converter
 
 
@@ -406,3 +407,118 @@ def test_cli_preserves_monochrome_and_supports_colored_plain_and_file_output(
     ) == 0
     plain_output = capsys.readouterr().out
     assert "\x1b[" not in plain_output
+
+
+@pytest.mark.parametrize(
+    "channels",
+    [
+        (True, 0, 0),
+        (0, True, 0),
+        (0, 0, True),
+        (True, True, True),
+    ],
+)
+def test_rendered_cell_rejects_boolean_rgb_channels(
+    channels: tuple[int, int, int],
+) -> None:
+    with pytest.raises(ValueError, match="Rendered cell RGB"):
+        converter.RenderedCell("#", *channels)
+    with pytest.raises(ValueError):
+        converter.calculate_luminance(channels)
+    with pytest.raises(ValueError):
+        converter.adjust_rgb_color(channels)
+
+
+def test_rendered_cell_rejects_boolean_background_channel() -> None:
+    with pytest.raises(ValueError, match="background"):
+        converter.RenderedCell("#", 0, 0, 0, (True, 0, 0))
+
+
+@pytest.mark.parametrize("rgb", [(1, 2), (1, 2, 3, 4), (1, 2, 300), (1, 2, "3"), None])
+def test_256color_quantizers_reject_invalid_rgb_values(rgb) -> None:
+    with pytest.raises(ValueError):
+        color_utils.rgb_to_xterm256(rgb)
+    with pytest.raises(ValueError):
+        color_utils.xterm256_color_index(rgb)
+    with pytest.raises(ValueError):
+        converter.rgb_to_256_color_index(rgb)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    ["1", None, True, float("nan"), float("inf"), float("-inf")],
+)
+def test_numeric_validation_raises_value_error_for_non_numbers(
+    invalid_value,
+) -> None:
+    with pytest.raises(ValueError):
+        converter.calculate_output_dimensions(10, 10, 10, invalid_value)
+    with pytest.raises(ValueError):
+        converter.adjust_luminance(100, brightness=invalid_value)
+    with pytest.raises(ValueError):
+        converter.adjust_luminance(invalid_value)
+    with pytest.raises(ValueError):
+        converter.map_brightness_to_character(invalid_value)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    ["x", None, True, float("nan"), float("inf")],
+)
+def test_dithering_rejects_non_finite_or_non_numeric_luminance(
+    invalid_value,
+) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        converter.apply_floyd_steinberg_dithering([[invalid_value]], " .#")
+
+
+def test_load_rejects_decompression_bomb_image(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "large.png"
+    Image.new("RGB", (64, 48), (20, 80, 150)).save(path, format="PNG")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+
+    with pytest.raises(ValueError, match="too large"):
+        converter.load_image(path)
+
+
+def test_color_utils_quantization_parity_for_representative_colors() -> None:
+    cube_levels = (0, 95, 135, 175, 215, 255)
+    samples = [
+        (red, green, blue)
+        for red in cube_levels
+        for green in cube_levels
+        for blue in cube_levels
+    ]
+    samples.extend((value, value, value) for value in range(256))
+    samples.extend(
+        ((index * 37) % 256, (index * 91) % 256, (index * 143) % 256)
+        for index in range(2000)
+    )
+
+    def palette_rgb(index: int) -> tuple[int, int, int]:
+        if index >= 232:
+            value = 8 + 10 * (index - 232)
+            return value, value, value
+        offset = index - 16
+        return (
+            cube_levels[offset // 36],
+            cube_levels[(offset % 36) // 6],
+            cube_levels[offset % 6],
+        )
+
+    for rgb in samples:
+        quantized = color_utils.rgb_to_xterm256(rgb)
+        index = color_utils.xterm256_color_index(rgb)
+        assert converter.rgb_to_xterm256(rgb) == quantized
+        assert converter.rgb_to_256_color_index(rgb) == index
+        assert palette_rgb(index) == quantized
+
+
+def test_color_utils_rejects_boolean_channels() -> None:
+    for rgb in ((True, 0, 0), (0, False, 0), (0, 0, True)):
+        with pytest.raises(ValueError):
+            color_utils.rgb_to_xterm256(rgb)
+        with pytest.raises(ValueError):
+            color_utils.xterm256_color_index(rgb)
+        with pytest.raises(ValueError):
+            converter.rgb_to_256_color_index(rgb)

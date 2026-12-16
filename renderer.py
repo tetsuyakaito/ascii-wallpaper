@@ -16,8 +16,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Hashable, Protocol, Sequence
 
+from color_utils import (
+    rgb_to_xterm256,
+    validate_rgb_color,
+    xterm256_color_index as xterm256_color_index,  # preserved public API
+)
+
 
 RGBColor = tuple[int, int, int]
+_QUANTIZED_COLOR_CACHE_MIN_ENTRIES = 65536
 ColorMode = str
 
 
@@ -47,13 +54,7 @@ class RenderBackend(Protocol):
 
 
 def _validate_color(color: RGBColor, name: str) -> None:
-    if len(color) != 3 or any(
-        not isinstance(channel, int)
-        or isinstance(channel, bool)
-        or not 0 <= channel <= 255
-        for channel in color
-    ):
-        raise ValueError(f"{name} must contain three integer channels from 0 to 255.")
+    validate_rgb_color(color, name)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +82,11 @@ class RendererConfig:
             raise ValueError("Resolution must be a pair of positive integers.")
         if not isinstance(self.font_size, int) or isinstance(self.font_size, bool) or self.font_size < 1:
             raise ValueError("Font size must be a positive integer.")
-        if not isinstance(self.max_glyph_cache_entries, int) or self.max_glyph_cache_entries < 1:
+        if (
+            not isinstance(self.max_glyph_cache_entries, int)
+            or isinstance(self.max_glyph_cache_entries, bool)
+            or self.max_glyph_cache_entries < 1
+        ):
             raise ValueError("Glyph cache size must be a positive integer.")
         _validate_color(self.background_color, "Background color")
         _validate_color(self.monochrome_color, "Monochrome foreground color")
@@ -243,35 +248,6 @@ class FramePerformanceMonitor:
         )
 
 
-def rgb_to_xterm256(rgb: RGBColor) -> RGBColor:
-    """Quantize RGB to the nearest xterm 256-color cube or gray-ramp color."""
-    _validate_color(rgb, "RGB color")
-    levels = (0, 95, 135, 175, 215, 255)
-    positions = tuple(
-        min(range(6), key=lambda i: abs(channel - levels[i])) for channel in rgb
-    )
-    cube_color = tuple(levels[index] for index in positions)
-    average = sum(rgb) / 3
-    gray_step = min(23, max(0, round((average - 8) / 10)))
-    gray_value = 8 + 10 * gray_step
-    gray_color = (gray_value, gray_value, gray_value)
-    cube_distance = sum((a - b) ** 2 for a, b in zip(rgb, cube_color))
-    gray_distance = sum((a - b) ** 2 for a, b in zip(rgb, gray_color))
-    return gray_color if gray_distance < cube_distance else cube_color
-
-
-def xterm256_color_index(rgb: RGBColor) -> int:
-    """Return the xterm 256-color index corresponding to a quantized RGB value."""
-    quantized = rgb_to_xterm256(rgb)
-    cube_levels = (0, 95, 135, 175, 215, 255)
-    if quantized[0] == quantized[1] == quantized[2] and 8 <= quantized[0] <= 238:
-        step = (quantized[0] - 8) // 10
-        if quantized[0] == 8 + 10 * step:
-            return 232 + step
-    positions = tuple(cube_levels.index(channel) for channel in quantized)
-    return 16 + 36 * positions[0] + 6 * positions[1] + positions[2]
-
-
 def _find_monospace_font(pygame: Any) -> str:
     for family in ("dejavusansmono", "liberationmono", "monospace", "consolas"):
         path = pygame.font.match_font(family)
@@ -317,11 +293,28 @@ class PygameRenderer:
         self._glyph_profile_cache: dict[tuple[Any, ...], dict[str, Any]] = {}
         self._glyph_atlas_cache: dict[tuple[Any, ...], Any] = {}
         self._glyph_cache = GlyphSurfaceCache(self.config.max_glyph_cache_entries)
+        self._scaled_glyph_cache = GlyphSurfaceCache(
+            self.config.max_glyph_cache_entries
+        )
+        self._quantized_color_cache: OrderedDict[RGBColor, RGBColor] = OrderedDict()
+        self._max_quantized_color_entries = max(
+            _QUANTIZED_COLOR_CACHE_MIN_ENTRIES,
+            self.config.max_glyph_cache_entries,
+        )
+        self._offscreen_surface: Any | None = None
+        self._offscreen_size: tuple[int, int] | None = None
         self._control_commands: deque[str] = deque()
+        self._display_initialized = False
+        self._font_initialized = False
 
-        self._pygame.init()
+        # Only initialize the display and font modules. Initializing audio or
+        # the mixer is unnecessary for preview/wallpaper rendering and can
+        # hang during shutdown on systems without an audio device.
+        self._pygame.display.init()
+        self._display_initialized = True
         try:
             self._pygame.font.init()
+            self._font_initialized = True
             self._font_path = (
                 str(self.config.font_path)
                 if self.config.font_path is not None
@@ -331,7 +324,7 @@ class PygameRenderer:
             self._window_size = tuple(self._screen.get_size())
             self._font = self._get_font(self.config.font_size)
         except Exception:
-            self._pygame.quit()
+            self._quit_initialized_subsystems()
             raise
 
     @property
@@ -501,8 +494,40 @@ class PygameRenderer:
             return self.config.monochrome_color
         rgb = (cell.red, cell.green, cell.blue)
         if self.config.color_mode == "256color":
-            return rgb_to_xterm256(rgb)
+            return self._quantize_256(rgb)
         return rgb
+
+    def _quantize_256(self, rgb: RGBColor) -> RGBColor:
+        """Return a cached xterm-256 quantization for an RGB color."""
+        key = tuple(rgb)
+        cached = self._quantized_color_cache.pop(key, None)
+        if cached is not None:
+            self._quantized_color_cache[key] = cached
+            return cached
+        quantized = rgb_to_xterm256(key)
+        self._quantized_color_cache[key] = quantized
+        if len(self._quantized_color_cache) > self._max_quantized_color_entries:
+            self._quantized_color_cache.popitem(last=False)
+        return quantized
+
+    def _create_base_glyph_surface(self, character: str) -> Any:
+        surface = self._font.render(character, self.config.antialias, (255, 255, 255))
+        if not self.config.antialias:
+            convert_alpha = getattr(surface, "convert_alpha", None)
+            if convert_alpha is not None:
+                surface = convert_alpha()
+        return surface
+
+    def _tint_surface(self, base_surface: Any, color: RGBColor) -> Any | None:
+        if color == (255, 255, 255):
+            return base_surface
+        copy_surface = getattr(base_surface, "copy", None)
+        blend_mult = getattr(self._pygame, "BLEND_RGBA_MULT", None)
+        if copy_surface is None or blend_mult is None:
+            return None
+        tinted = copy_surface()
+        tinted.fill(color, special_flags=blend_mult)
+        return tinted
 
     def _glyph_surface(
         self,
@@ -511,43 +536,56 @@ class PygameRenderer:
         font_size: tuple[int, int],
         scale: float,
     ) -> Any:
-        font = self._font
-
-        def create_surface() -> Any:
-            surface = font.render(character, self.config.antialias, color)
-            if scale < 0.999:
-                width, height = surface.get_size()
-                target = (max(1, round(width * scale)), max(1, round(height * scale)))
-                surface = self._pygame.transform.smoothscale(surface, target)
-            return surface
-
-        key = (
+        base_key = (
             character,
-            color,
             self._font_path,
             self.config.font_size,
+            self.config.antialias,
             font_size,
-            round(scale, 4),
         )
-        return self._glyph_cache.get_or_create(key, create_surface)
+        base_surface = self._glyph_cache.get_or_create(
+            base_key, lambda: self._create_base_glyph_surface(character)
+        )
 
-    def render_frame(
+        if scale >= 0.999:
+            tinted = self._tint_surface(base_surface, color)
+            if tinted is not None:
+                return tinted
+            return self._font.render(character, self.config.antialias, color)
+
+        scaled_key = (base_key, color, round(scale, 4))
+
+        def create_scaled_surface() -> Any:
+            tinted = self._tint_surface(base_surface, color)
+            if tinted is None:
+                tinted = self._font.render(
+                    character, self.config.antialias, color
+                )
+            width, height = tinted.get_size()
+            target = (max(1, round(width * scale)), max(1, round(height * scale)))
+            return self._pygame.transform.smoothscale(tinted, target)
+
+        return self._scaled_glyph_cache.get_or_create(
+            scaled_key, create_scaled_surface
+        )
+
+    def _draw_frame(
         self,
         frame: FrameLike,
-        performance: FramePerformanceSnapshot | None = None,
+        surface: Any,
+        output_size: tuple[int, int],
+        performance: FramePerformanceSnapshot | None,
     ) -> None:
-        """Draw a cell frame and present it, reusing cached glyph surfaces."""
         rows = frame.cells
         if rows and any(len(row) != len(rows[0]) for row in rows):
             raise ValueError("Frame cell rows must be rectangular.")
-        self._screen.fill(self.config.background_color)
+        surface.fill(self.config.background_color)
         if not rows or not rows[0]:
-            self._pygame.display.flip()
             return
 
         font_cell_width, _ = self._font.size("M")
         font_cell_height = self._font.get_linesize()
-        output_width, output_height = self._window_size
+        output_width, output_height = output_size
         scale = min(
             1.0,
             output_width / (len(rows[0]) * font_cell_width),
@@ -568,12 +606,12 @@ class PygameRenderer:
                 render_background = tuple(self.config.background_color)
                 if cell_background is not None and self.config.color_mode != "monochrome":
                     render_background = (
-                        rgb_to_xterm256(cell_background)
+                        self._quantize_256(cell_background)
                         if self.config.color_mode == "256color"
                         else cell_background
                     )
                     if render_background != tuple(self.config.background_color):
-                        self._screen.fill(
+                        surface.fill(
                             render_background,
                             (position_x, position_y, slot_width, slot_height),
                         )
@@ -593,7 +631,7 @@ class PygameRenderer:
                     position_x + (slot_width - glyph_width) // 2,
                     position_y + (slot_height - glyph_height) // 2,
                 )
-                self._screen.blit(glyph, position)
+                surface.blit(glyph, position)
 
         if self.config.show_fps and performance is not None:
             label = (
@@ -603,17 +641,52 @@ class PygameRenderer:
                 f"drop {performance.dropped_frames}"
             )
             overlay = self._font.render(label, True, self.config.monochrome_color)
-            self._screen.blit(overlay, (8, 8))
+            surface.blit(overlay, (8, 8))
+
+    def render_frame(
+        self,
+        frame: FrameLike,
+        performance: FramePerformanceSnapshot | None = None,
+    ) -> None:
+        """Draw a cell frame, present it, and reuse cached glyph masks."""
+        self._draw_frame(frame, self._screen, self._window_size, performance)
         self._pygame.display.flip()
+
+    def render_frame_rgb(
+        self,
+        frame: FrameLike,
+        performance: FramePerformanceSnapshot | None = None,
+    ) -> tuple[bytes, int, int]:
+        """Render a frame offscreen and return raw RGB bytes, width, and height.
+
+        The reusable offscreen target has the renderer's current
+        :attr:`window_size`. Unlike :meth:`render_frame`, this does not call
+        ``display.flip``, making it suitable for GTK wallpaper presentation and
+        video cache frame generation.
+        """
+        output_size = self._window_size
+        width, height = output_size
+        surface = self._offscreen_surface
+        if surface is None or self._offscreen_size != output_size:
+            surface = self._pygame.Surface(output_size, depth=32)
+            self._offscreen_surface = surface
+            self._offscreen_size = output_size
+        self._draw_frame(frame, surface, output_size, performance)
+        image_module = self._pygame.image
+        to_bytes = getattr(image_module, "tobytes", None)
+        if to_bytes is None:
+            to_bytes = image_module.tostring
+        return to_bytes(surface, "RGB"), width, height
 
     def rasterize_frame(
         self, frame: FrameLike, resolution: tuple[int, int]
     ):
         """Render one cell frame to an RGB Pillow image without presenting it.
 
-        This uses the same font, glyph surfaces, color handling, and cell
-        placement as normal playback. The active display surface and size are
-        restored even if rasterization fails.
+        This uses the same font, glyph masks, color handling, and cell
+        placement as normal playback through :meth:`render_frame_rgb`. The
+        active display surface and size are restored even if rasterization
+        fails.
         """
         from PIL import Image
 
@@ -629,15 +702,23 @@ class PygameRenderer:
         ):
             raise ValueError("Raster resolution must contain two positive integers.")
         old_screen, old_size = self._screen, self._window_size
-        target = self._pygame.Surface(resolution, depth=32)
         try:
-            self._screen = target
             self._window_size = resolution
-            self.render_frame(frame, None)
-            rgb = self._pygame.image.tostring(target, "RGB")
-            return Image.frombytes("RGB", resolution, rgb)
+            rgb, width, height = self.render_frame_rgb(frame, None)
+            return Image.frombytes("RGB", (width, height), rgb)
         finally:
             self._screen, self._window_size = old_screen, old_size
+
+    def _quit_initialized_subsystems(self) -> None:
+        """Quit only the Pygame subsystems this renderer initialized."""
+        try:
+            if self._display_initialized:
+                self._display_initialized = False
+                self._pygame.display.quit()
+        finally:
+            if self._font_initialized:
+                self._font_initialized = False
+                self._pygame.font.quit()
 
     def close(self) -> None:
         """Release display and font resources; safe to call more than once."""
@@ -645,12 +726,16 @@ class PygameRenderer:
             return
         self._closed = True
         self._glyph_cache.clear()
+        self._scaled_glyph_cache.clear()
         self._font_cache.clear()
         self._glyph_coverage_cache.clear()
         self._glyph_profile_cache.clear()
-        self._pygame.display.quit()
-        self._pygame.font.quit()
-        self._pygame.quit()
+        self._glyph_atlas_cache.clear()
+        self._quantized_color_cache.clear()
+        self._control_commands.clear()
+        self._offscreen_surface = None
+        self._offscreen_size = None
+        self._quit_initialized_subsystems()
 
     def __enter__(self) -> PygameRenderer:
         return self
