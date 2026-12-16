@@ -258,6 +258,125 @@ def _find_monospace_font(pygame: Any) -> str:
     )
 
 
+_BRAILLE_FIRST_CODEPOINT = 0x2800
+_BRAILLE_LAST_CODEPOINT = 0x28FF
+# (column, row, bit) for Unicode Braille patterns U+2800..U+28FF.
+_BRAILLE_DOT_LAYOUT = (
+    (0, 0, 0x01),
+    (0, 1, 0x02),
+    (0, 2, 0x04),
+    (1, 0, 0x08),
+    (1, 1, 0x10),
+    (1, 2, 0x20),
+    (0, 3, 0x40),
+    (1, 3, 0x80),
+)
+
+
+def _is_braille_character(character: str) -> bool:
+    return (
+        len(character) == 1
+        and _BRAILLE_FIRST_CODEPOINT
+        <= ord(character)
+        <= _BRAILLE_LAST_CODEPOINT
+    )
+
+
+def _braille_dot_geometry(
+    cell_width: int, cell_height: int
+) -> tuple[tuple[float, float, float], ...]:
+    """Return (center_x, center_y, radius) for the eight Braille dot cells.
+
+    Centers are spread evenly over a 2x4 grid with half-cell margins. The
+    radius is one sixth of the cell width (one twelfth of the height) so the
+    dots keep a visible gap at ordinary monospace cell sizes. The alpha mask
+    built by :func:`_braille_alpha_bytes` is the shared geometry contract for
+    font-independent Braille rendering and matching.
+    """
+    radius = max(1.0, min(cell_width / 6.0, cell_height / 12.0))
+    centers = tuple(
+        (
+            cell_width * (column + 0.5) / 2.0,
+            cell_height * (row + 0.5) / 4.0,
+            radius,
+        )
+        for column, row, _bit in _BRAILLE_DOT_LAYOUT
+    )
+    return centers
+
+
+def _synthesized_braille_alpha(
+    character: str, cell_width: int, cell_height: int
+) -> bytes:
+    """Rasterize a Braille pattern into a row-major alpha mask.
+
+    Each set Unicode dot becomes an anti-aliased filled circle. This does not
+    depend on the selected font, so all 256 patterns stay distinct even when
+    the monospace font omits Braille (as DejaVu Sans Mono does).
+    """
+    bits = ord(character) - _BRAILLE_FIRST_CODEPOINT
+    alpha = bytearray(cell_width * cell_height)
+    if bits == 0:
+        return bytes(alpha)
+    for (column, row, bit), (center_x, center_y, radius) in zip(
+        _BRAILLE_DOT_LAYOUT, _braille_dot_geometry(cell_width, cell_height)
+    ):
+        if not bits & bit:
+            continue
+        left = max(0, math.floor(center_x - radius - 1))
+        right = min(cell_width - 1, math.ceil(center_x + radius + 1))
+        top = max(0, math.floor(center_y - radius - 1))
+        bottom = min(cell_height - 1, math.ceil(center_y + radius + 1))
+        for y in range(top, bottom + 1):
+            delta_y = (y + 0.5) - center_y
+            for x in range(left, right + 1):
+                distance = math.hypot((x + 0.5) - center_x, delta_y)
+                coverage = min(1.0, max(0.0, radius + 0.5 - distance))
+                value = round(coverage * 255)
+                index = y * cell_width + x
+                if value > alpha[index]:
+                    alpha[index] = value
+    return bytes(alpha)
+
+
+def _braille_alpha_bytes(
+    character: str, cell_width: int, cell_height: int
+) -> bytes:
+    """Return the alpha mask used for Braille rendering and matching.
+
+    ``render_presets.braille_alpha_mask(character, cell_width, cell_height)``
+    is the shared dot-geometry helper used by the glyph matcher. Using it here
+    keeps rendered pixels and matcher atlas masks identical. If the helper is
+    unavailable, the renderer's deterministic local geometry is the fallback
+    contract: row-major bytes of length ``cell_width * cell_height``.
+    """
+    try:
+        import render_presets
+    except ImportError:
+        render_presets = None
+    helper = getattr(render_presets, "braille_alpha_mask", None)
+    if helper is not None:
+        try:
+            alpha = helper(character, cell_width, cell_height)
+        except (TypeError, ValueError):
+            alpha = None
+        if isinstance(alpha, (bytes, bytearray)) and (
+            len(alpha) == cell_width * cell_height
+        ):
+            return bytes(alpha)
+    return _synthesized_braille_alpha(character, cell_width, cell_height)
+
+
+def _rgba_bytes_from_alpha(alpha: bytes) -> bytes:
+    """Expand a row-major alpha mask into opaque-white RGBA pixel data."""
+    rgba = bytearray(len(alpha) * 4)
+    rgba[0::4] = b"\xff" * len(alpha)
+    rgba[1::4] = b"\xff" * len(alpha)
+    rgba[2::4] = b"\xff" * len(alpha)
+    rgba[3::4] = alpha
+    return bytes(rgba)
+
+
 class PygameRenderer:
     """Pygame display backend with fixed-cell placement and bounded glyph caching."""
 
@@ -366,9 +485,7 @@ class PygameRenderer:
             area_alpha = cell_width * cell_height * 255
             coverage: dict[str, float] = {}
             for character in charset:
-                glyph = self._font.render(
-                    character, self.config.antialias, (255, 255, 255)
-                )
+                glyph = self._create_base_glyph_surface(character, metrics)
                 glyph_width, glyph_height = glyph.get_size()
                 offset_x = (cell_width - glyph_width) // 2
                 offset_y = (cell_height - glyph_height) // 2
@@ -510,12 +627,43 @@ class PygameRenderer:
             self._quantized_color_cache.popitem(last=False)
         return quantized
 
-    def _create_base_glyph_surface(self, character: str) -> Any:
+    def _create_base_glyph_surface(
+        self,
+        character: str,
+        cell_size: tuple[int, int] | None = None,
+    ) -> Any:
+        if _is_braille_character(character):
+            return self._create_braille_surface(
+                character, cell_size or self.cell_metrics
+            )
         surface = self._font.render(character, self.config.antialias, (255, 255, 255))
         if not self.config.antialias:
             convert_alpha = getattr(surface, "convert_alpha", None)
             if convert_alpha is not None:
                 surface = convert_alpha()
+        return surface
+
+    def _create_braille_surface(
+        self, character: str, cell_size: tuple[int, int]
+    ) -> Any:
+        """Build a font-independent RGBA mask for one Braille pattern."""
+        width, height = cell_size
+        alpha = _braille_alpha_bytes(character, width, height)
+        image_module = getattr(self._pygame, "image", None)
+        from_buffer = getattr(image_module, "frombuffer", None)
+        if from_buffer is not None:
+            return from_buffer(
+                _rgba_bytes_from_alpha(alpha), (width, height), "RGBA"
+            )
+        surface = self._pygame.Surface(
+            (width, height), getattr(self._pygame, "SRCALPHA", 0)
+        )
+        surface.fill((255, 255, 255, 0))
+        for index, value in enumerate(alpha):
+            if value:
+                surface.set_at(
+                    (index % width, index // width), (255, 255, 255, value)
+                )
         return surface
 
     def _tint_surface(self, base_surface: Any, color: RGBColor) -> Any | None:
@@ -544,7 +692,8 @@ class PygameRenderer:
             font_size,
         )
         base_surface = self._glyph_cache.get_or_create(
-            base_key, lambda: self._create_base_glyph_surface(character)
+            base_key,
+            lambda: self._create_base_glyph_surface(character, font_size),
         )
 
         if scale >= 0.999:

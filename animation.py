@@ -462,7 +462,14 @@ class AnimationEngine:
             row: list[converter.RenderedCell] = []
             for x, base in enumerate(base_row):
                 strength = self.strength_map[y][x]
-                if strength == 0.0 or self._protected[y][x]:
+                # Blank cells are deliberate empty background (glyph-only
+                # rendering); animation must not populate them with wave or
+                # shimmer glyphs.
+                if (
+                    strength == 0.0
+                    or self._protected[y][x]
+                    or base.character == " "
+                ):
                     row.append(base.cell)
                     continue
 
@@ -493,12 +500,19 @@ class AnimationEngine:
                 if character == base.character and rgb == base.rgb:
                     row.append(base.cell)
                 else:
-                    row.append(converter.RenderedCell(character, *rgb))
+                    row.append(
+                        converter.RenderedCell(
+                            character, *rgb, background=base.cell.background
+                        )
+                    )
             rows.append(tuple(row))
 
         for (x, y), particles in self._particle_positions(timestamp).items():
             row = list(rows[y])
-            row[x] = converter.RenderedCell(particles.glyph, *particles.color)
+            background = self._base[y][x].cell.background
+            row[x] = converter.RenderedCell(
+                particles.glyph, *particles.color, background=background
+            )
             rows[y] = tuple(row)
 
         return AnimationFrame(timestamp, tuple(rows))

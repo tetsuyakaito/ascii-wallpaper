@@ -41,17 +41,26 @@ class FakeSurface:
         self.fill_rects: list[tuple[int, int, int, int] | None] = []
         self.blits: list[tuple[Any, tuple[int, int]]] = []
         self.tint_color: tuple[int, int, int] | None = None
+        self.pixels: dict[tuple[int, int], tuple[int, ...]] = {}
+        self.buffer: tuple[bytes, tuple[int, int], str] | None = None
 
     def get_size(self) -> tuple[int, int]:
         return self._size
 
     def get_at(self, position: tuple[int, int]) -> Any:
+        if position in self.pixels:
+            return SimpleNamespace(a=self.pixels[position][3])
         index = position[1] * self._size[0] + position[0]
         return SimpleNamespace(a=255 if index < self._ink_pixels else 0)
+
+    def set_at(self, position: tuple[int, int], color: tuple[int, ...]) -> None:
+        self.pixels[position] = tuple(color)
 
     def copy(self) -> FakeSurface:
         copied = FakeSurface(self._size, self._ink_pixels, depth=self.depth)
         copied.tint_color = self.tint_color
+        copied.pixels = dict(self.pixels)
+        copied.buffer = self.buffer
         return copied
 
     def convert_alpha(self) -> FakeSurface:
@@ -105,6 +114,7 @@ class FakePygame:
     K_ESCAPE = 5
     VIDEORESIZE = 6
     BLEND_RGBA_MULT = 16
+    SRCALPHA = 32
 
     def __init__(self, coverage: dict[str, float] | None = None) -> None:
         self.font_calls: list[tuple[str, tuple[int, int, int]]] = []
@@ -147,6 +157,7 @@ class FakePygame:
         self.image = SimpleNamespace(
             tostring=self._tostring,
             tobytes=self._tostring,
+            frombuffer=self._frombuffer,
         )
         self.Surface = self._surface
 
@@ -156,6 +167,17 @@ class FakePygame:
     def _tostring(self, surface: FakeSurface, pixel_format: str) -> bytes:
         width, height = surface.get_size()
         return bytes(width * height * 3)
+
+    def _frombuffer(
+        self, data: bytes, size: tuple[int, int], pixel_format: str
+    ) -> FakeSurface:
+        surface = FakeSurface(size)
+        surface.buffer = (bytes(data), size, pixel_format)
+        if pixel_format == "RGBA":
+            # calibrate_glyph_coverage sums the alpha channel, so expose the
+            # number of nonempty Braille pixels as fake ink coverage.
+            surface._ink_pixels = sum(1 for alpha in data[3::4] if alpha)
+        return surface
 
     def _font(self, path: str, size: int) -> FakeFont:
         return FakeFont(size, self.font_calls, self.coverage)
@@ -291,6 +313,79 @@ def test_truecolor_glyph_cache_reuses_surfaces_across_many_unique_colors() -> No
     assert renderer.glyph_cache.hits == 2 * columns * rows - len(characters)
     assert renderer.glyph_cache.evictions == 0
     assert len(renderer._screen.blits) == 2 * columns * rows
+    renderer.close()
+
+
+def test_extended_unicode_glyphs_render_and_cache_by_character() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(80, 40)), pygame_module=pygame
+    )
+    glyphs = ("█", "░", "▀", "─", "╬", "●", "⣿", "⠁")
+    cells = tuple(converter.RenderedCell(glyph, 10, 20, 30) for glyph in glyphs)
+    grid = FakeFrame((cells,))
+
+    renderer.render_frame(grid)
+    renderer.render_frame(grid)
+
+    font_glyphs = [
+        glyph for glyph in glyphs if not 0x2800 <= ord(glyph) <= 0x28FF
+    ]
+    assert pygame.font_calls == [
+        (glyph, (255, 255, 255)) for glyph in font_glyphs
+    ]
+    assert renderer.glyph_cache.misses == len(glyphs)
+    assert renderer.glyph_cache.hits == len(glyphs)
+    assert len(renderer._screen.blits) == 2 * len(glyphs)
+    assert {blit[0].tint_color for blit in renderer._screen.blits} == {(10, 20, 30)}
+    renderer.close()
+
+
+def test_braille_glyphs_are_synthesized_without_font_fallback() -> None:
+    from render_presets import braille_alpha_mask
+
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(resolution=(80, 40)), pygame_module=pygame
+    )
+    glyphs = ("⠁", "⠂", "⡀", "⣿")
+    cell_size = renderer.cell_metrics
+
+    surfaces = {
+        glyph: renderer._create_base_glyph_surface(glyph, cell_size)
+        for glyph in glyphs
+    }
+    buffers = [surface.buffer[0] for surface in surfaces.values()]
+    assert pygame.font_calls == []
+    assert len(set(buffers)) == len(glyphs)
+    assert all(surface.buffer[1] == cell_size for surface in surfaces.values())
+    assert all(len(buffer) == cell_size[0] * cell_size[1] * 4 for buffer in buffers)
+    # Renderer pixels use exactly the matcher's shared dot geometry.
+    for glyph, surface in surfaces.items():
+        assert surface.buffer[0][3::4] == braille_alpha_mask(glyph, *cell_size)
+    # U+2800 is a blank Braille cell and contains no ink.
+    blank = renderer._create_base_glyph_surface("⠀", cell_size)
+    assert not any(blank.buffer[0][3::4])
+
+    renderer.render_frame(
+        FakeFrame(([converter.RenderedCell(glyph, 10, 20, 30) for glyph in glyphs],))
+    )
+    assert pygame.font_calls == []
+    assert renderer.glyph_cache.misses == len(glyphs)
+    renderer.close()
+
+
+def test_unicode_glyph_coverage_calibration_accepts_blocks_and_braille() -> None:
+    pygame = FakePygame({"█": 0.9, "⣿": 0.6, "░": 0.3, " ": 0.0})
+    renderer = PygameRenderer(RendererConfig(), pygame_module=pygame)
+    charset = " █░⣿"
+    measured = renderer.calibrate_glyph_coverage(charset)
+
+    assert set(measured) == set(charset)
+    assert measured["█"] > measured["⣿"] > measured["░"] > measured[" "]
+    calls_after_first = len(pygame.font_calls)
+    renderer.calibrate_glyph_coverage(charset)
+    assert len(pygame.font_calls) == calls_after_first
     renderer.close()
 
 
@@ -446,6 +541,78 @@ def test_256color_video_background_is_quantized_to_palette() -> None:
     cell = converter.RenderedCell("#", 200, 100, 50, (238, 12, 52))
     renderer.render_frame(FakeFrame([[cell]]))
     assert renderer._screen.fills[-1] == rgb_to_xterm256((238, 12, 52))
+    renderer.close()
+
+
+def test_cell_background_fill_applies_to_offscreen_and_rasterized_frames() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(
+            resolution=(80, 40),
+            color_mode="truecolor",
+            background_color=(0, 0, 0),
+        ),
+        pygame_module=pygame,
+    )
+    grid = FakeFrame(
+        [[converter.RenderedCell("█", 200, 100, 50, (20, 30, 40))]]
+    )
+
+    pixels, width, height = renderer.render_frame_rgb(grid)
+    offscreen = renderer._offscreen_surface
+    assert (width, height) == (80, 40)
+    assert len(pixels) == 80 * 40 * 3
+    assert offscreen.fills[0] == (0, 0, 0)
+    background_index = offscreen.fills.index((20, 30, 40))
+    assert offscreen.fill_rects[background_index] == (36, 12, 8, 16)
+
+    image = renderer.rasterize_frame(grid, (80, 40))
+    assert image.mode == "RGB"
+    assert image.size == (80, 40)
+    assert (20, 30, 40) in renderer._offscreen_surface.fills
+    assert pygame.flip_calls == 0
+    renderer.close()
+
+
+def test_256color_cell_background_is_quantized_and_skips_matching_foreground() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(
+            resolution=(80, 40), color_mode="256color", background_color=(0, 0, 0)
+        ),
+        pygame_module=pygame,
+    )
+    background = (238, 12, 52)
+    quantized_background = renderer_module.rgb_to_xterm256(background)
+    matching = converter.RenderedCell("#", *background, background)
+    contrasting = converter.RenderedCell("@", 0, 255, 0, background)
+
+    renderer.render_frame(FakeFrame([[matching, contrasting]]))
+
+    assert renderer._screen.fills == [
+        (0, 0, 0),
+        quantized_background,
+        quantized_background,
+    ]
+    assert len(renderer._screen.blits) == 1
+    assert renderer._screen.blits[0][0].tint_color == (0, 255, 0)
+    renderer.close()
+
+
+def test_256color_background_equal_to_configured_color_needs_no_fill_rect() -> None:
+    pygame = FakePygame()
+    renderer = PygameRenderer(
+        RendererConfig(
+            resolution=(80, 40), color_mode="256color", background_color=(0, 0, 0)
+        ),
+        pygame_module=pygame,
+    )
+    cell = converter.RenderedCell("#", 255, 255, 255, (0, 0, 0))
+
+    renderer.render_frame(FakeFrame([[cell]]))
+
+    assert renderer._screen.fills == [(0, 0, 0)]
+    assert len(renderer._screen.blits) == 1
     renderer.close()
 
 

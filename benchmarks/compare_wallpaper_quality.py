@@ -1,6 +1,9 @@
 """Render a reproducible 80-column vs automatic-FHD image comparison.
 
-Example: python benchmarks/compare_wallpaper_quality.py samples/img2.jpg
+Examples:
+    python benchmarks/compare_wallpaper_quality.py samples/img2.jpg
+    python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality detailed
+    python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality balanced --glyph-only
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ if str(ROOT) not in sys.path:
 
 import converter
 from preview import build_animation_engine
+from render_presets import QUALITY_CHOICES, resolve_quality
 from renderer import PygameRenderer, RendererConfig, rgb_to_xterm256
 from wallpaper_quality import calculate_wallpaper_grid
 
@@ -46,6 +50,14 @@ def main() -> int:
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
     parser.add_argument(
+        "--quality", choices=QUALITY_CHOICES, default=None,
+        help="Render preset for the automatic render (default: detailed for stills)",
+    )
+    parser.add_argument(
+        "--glyph-only", action="store_true",
+        help="Disable per-cell background fill in the automatic render",
+    )
+    parser.add_argument(
         "--output", type=Path, default=ROOT / "output/wallpaper_1080p_quality_run",
         help="Directory for comparison outputs (default: output/wallpaper_1080p_quality_run)",
     )
@@ -58,6 +70,9 @@ def main() -> int:
         parser.error("resolution and font size must be positive")
     if not args.image.is_file():
         parser.error(f"image not found: {args.image}")
+    preset = resolve_quality(
+        args.quality, is_video=False, glyph_only=args.glyph_only
+    )
     source = converter.load_image(args.image)
     output = args.output.resolve()
     original_name = f"original_image{args.image.suffix.lower() or '.img'}"
@@ -75,7 +90,7 @@ def main() -> int:
         font_path=args.font_path, color_mode="truecolor", background_color=(0, 0, 0),
     ))
     try:
-        atlas = renderer.calibrate_glyph_atlas()
+        atlas = renderer.calibrate_glyph_atlas(preset.charset)
         aspect = converter.calculate_character_aspect_ratio(*renderer.cell_metrics)
         automatic_width, automatic_rows = calculate_wallpaper_grid(
             source.size, (width, height), renderer.cell_metrics
@@ -89,7 +104,7 @@ def main() -> int:
             glyph_coverage=atlas.coverage, charset=atlas.charset,
             glyph_atlas=atlas, source_image=source,
             background_color=(0, 0, 0), color_mode="truecolor",
-            quantize_rgb=rgb_to_xterm256,
+            quantize_rgb=rgb_to_xterm256, render_preset=preset,
         )
         original_panel = _contained(source, (width, height))
         previous_panel = _render(renderer, previous, (width, height))
@@ -102,7 +117,13 @@ def main() -> int:
         previous_panel.save(output / "previous_80_ascii.png")
         updated_panel.save(output / "updated_auto_fhd_ascii.png")
 
-        labels = ("Original source", "Previous: 80 columns", f"Updated: {automatic_width}×{automatic_rows} cells")
+        background = "background fill on" if preset.background_fill else "glyph-only"
+        labels = (
+            "Original source",
+            "Previous: 80 columns (legacy ASCII)",
+            f"Updated: {automatic_width}×{automatic_rows} cells, "
+            f"{preset.name} ({preset.glyph_set}, {background})",
+        )
         panels = (original_panel, previous_panel, updated_panel)
         comparison = Image.new("RGB", (width * len(panels), height + 40), (24, 24, 24))
         draw = ImageDraw.Draw(comparison)
@@ -117,8 +138,10 @@ def main() -> int:
         updated_mae = _mae(reference, updated_panel)
         report = (
             f"Input: {args.image}\nSource dimensions: {source.width}×{source.height}\n"
-            f"Display: {width}×{height}\nFont: {renderer._font_path} at {args.font_size}px; "
+            f"Display: {width}×{height}\nFont: {renderer.font_path} at {args.font_size}px; "
             f"cell {renderer.cell_metrics[0]}×{renderer.cell_metrics[1]}px\n"
+            f"Render quality: {preset.name} ({preset.glyph_set}); "
+            f"background fill: {'on' if preset.background_fill else 'off'}\n"
             f"Atlas candidates: {len(atlas.entries)}\nPrevious grid: 80×{previous.height}\n"
             f"Updated grid: {automatic_width}×{automatic_rows}\n"
             f"Mean absolute RGB error vs contained source: previous={previous_mae:.2f}, "

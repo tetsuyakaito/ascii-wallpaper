@@ -18,7 +18,33 @@ from animation import (
     density_order_from_coverage,
 )
 from cli_utils import VIDEO_SUFFIXES, parse_resolution as _resolution, parse_rgb as _rgb
-from renderer import PygameRenderer, RealtimePreview, RendererConfig
+from render_presets import (
+    QUALITY_CHOICES,
+    RenderPreset,
+    resolve_quality,
+)
+from renderer import (
+    PygameRenderer,
+    RealtimePreview,
+    RendererConfig,
+    rgb_to_xterm256,
+)
+
+
+def _coverage_for_charset(glyph_atlas, charset: str) -> dict[str, float] | None:
+    """Return atlas coverage only when it covers every required glyph.
+
+    Calibrated atlases can omit unsupported or duplicate glyphs. Passing a
+    partial coverage map to ``density_order_from_coverage`` would raise, and a
+    legacy converter expects an exact charset mapping, so fall back to the
+    existing uncalibrated ordering whenever any glyph is missing.
+    """
+    coverage = getattr(glyph_atlas, "coverage", None)
+    if not charset or not isinstance(coverage, Mapping):
+        return None
+    if all(character in coverage for character in charset):
+        return dict(coverage)
+    return None
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -49,6 +75,21 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--loop", action="store_true", help="Loop video input")
     parser.add_argument("--speed", type=float, default=1.0, help="Video playback speed")
     parser.add_argument(
+        "--quality", choices=QUALITY_CHOICES, default=None,
+        help=(
+            "Render quality preset (default: detailed for images, "
+            "balanced for video)"
+        ),
+    )
+    parser.add_argument(
+        "--glyph-only", action="store_true",
+        help="Keep glyph ink only on an empty background (this is the default)",
+    )
+    parser.add_argument(
+        "--background-fill", action="store_true",
+        help="Opt in to painting fitted per-cell background rectangles",
+    )
+    parser.add_argument(
         "--no-ai-guidance", action="store_true",
         help="Disable optional Gemini scene analysis even when GEMINI_API_KEY is set",
     )
@@ -68,6 +109,7 @@ def _animation_engine(
     color_mode: str = "truecolor",
     monochrome_color: tuple[int, int, int] = (230, 230, 230),
     quantize_rgb=None,
+    render_preset: RenderPreset | None = None,
 ) -> AnimationEngine:
     """Convert once and prepare a restrained set of time-based effects."""
     if glyph_atlas is None:
@@ -79,9 +121,14 @@ def _animation_engine(
         cells = converter.convert_to_cells(
             image_path, output_width=output_width, **conversion_options
         )
+        output_charset = charset
     else:
         from glyph_matching import match_image_cells
 
+        # An atlas is the source of truth for the glyph repertoire: it may
+        # omit unsupported characters from the requested preset charset.
+        # AnimationEngine validates its base cells against this charset.
+        output_charset = glyph_atlas.charset
         original = source_image if source_image is not None else converter.load_image(image_path)
         _columns, rows = converter.calculate_output_dimensions(
             original.width,
@@ -92,14 +139,22 @@ def _animation_engine(
         )
         empty_cell = converter.RenderedCell(" ", 0, 0, 0)
         cells = [[empty_cell for _ in range(output_width)] for _ in range(rows)]
+        matching_options = {
+            "background_color": background_color,
+            "color_mode": color_mode,
+            "monochrome_color": monochrome_color,
+            "quantize_rgb": quantize_rgb,
+        }
+        if render_preset is not None:
+            # The matcher applies the preset's tone enhancement and per-cell
+            # background fill. Omit the keyword for legacy callers so the
+            # historical transparent-cell behavior is preserved.
+            matching_options["preset"] = render_preset
         cells, _matching_ms = match_image_cells(
             original,
             cells,
             glyph_atlas,
-            background_color=background_color,
-            color_mode=color_mode,
-            monochrome_color=monochrome_color,
-            quantize_rgb=quantize_rgb,
+            **matching_options,
         )
     width, height = len(cells[0]), len(cells)
     config = AnimationConfig(
@@ -122,13 +177,16 @@ def _animation_engine(
     density_order = None
     if glyph_coverage is not None and isinstance(glyph_coverage, Mapping):
         try:
-            density_order = density_order_from_coverage(charset, glyph_coverage)
+            density_order = density_order_from_coverage(
+                output_charset, glyph_coverage
+            )
         except (TypeError, ValueError):
-            # Mismatched calibration data should not break legacy previews;
-            # the converter validates coverage itself when it applies it.
+            # Mismatched or partial calibration data (for example a video
+            # coverage map that only describes DEFAULT_CHARSET) must not break
+            # previews; fall back to charset order instead.
             density_order = None
     return AnimationEngine(
-        cells, config, charset=charset, density_order=density_order
+        cells, config, charset=output_charset, density_order=density_order
     )
 
 
@@ -145,7 +203,15 @@ def main(argv: list[str] | None = None) -> int:
     if arguments.speed <= 0:
         parser.error("--speed must be greater than zero")
 
+    is_video = arguments.image.suffix.lower() in VIDEO_SUFFIXES
+
     try:
+        preset = resolve_quality(
+            arguments.quality,
+            is_video=is_video,
+            glyph_only=arguments.glyph_only,
+            background_fill=arguments.background_fill,
+        )
         renderer = PygameRenderer(
             RendererConfig(
                 resolution=arguments.resolution,
@@ -158,7 +224,20 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         try:
-            glyph_coverage = renderer.calibrate_glyph_coverage(converter.DEFAULT_CHARSET)
+            glyph_atlas = renderer.calibrate_glyph_atlas(preset.charset)
+            image_glyph_coverage = _coverage_for_charset(
+                glyph_atlas, glyph_atlas.charset
+            )
+            video_glyph_coverage = _coverage_for_charset(
+                glyph_atlas, converter.DEFAULT_CHARSET
+            )
+            print(
+                f"Render quality: {preset.name} "
+                f"(glyph set: {preset.glyph_set}; "
+                f"{len(glyph_atlas.entries)} glyphs; "
+                f"background fill: {'on' if preset.background_fill else 'off'}).",
+                flush=True,
+            )
             guidance_worker = make_guidance_worker(disabled=arguments.no_ai_guidance)
             char_aspect_ratio = converter.calculate_character_aspect_ratio(
                 *renderer.cell_metrics
@@ -170,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
-            if arguments.image.suffix.lower() in VIDEO_SUFFIXES:
+            if is_video:
                 from video_playback import VideoPlayback
                 from video_source import VideoSource
 
@@ -180,22 +259,36 @@ def main(argv: list[str] | None = None) -> int:
                         renderer,
                         output_width=arguments.width,
                         char_aspect_ratio=char_aspect_ratio,
-                        glyph_coverage=glyph_coverage,
+                        glyph_coverage=video_glyph_coverage,
                         glyph_profiles=None,
                         speed=arguments.speed,
                         loop=arguments.loop,
                         guidance_worker=guidance_worker,
+                        glyph_atlas=glyph_atlas,
+                        render_preset=preset,
+                        background_color=arguments.background,
+                        color_mode=arguments.color_mode,
+                        monochrome_color=renderer.config.monochrome_color,
+                        quantize_rgb=rgb_to_xterm256,
                     ).run()
             else:
+                source_image = converter.load_image(arguments.image)
                 engine = _animation_engine(
                     arguments.image,
                     arguments.width,
                     char_aspect_ratio=char_aspect_ratio,
-                    glyph_coverage=glyph_coverage,
+                    glyph_coverage=image_glyph_coverage,
+                    charset=glyph_atlas.charset,
+                    glyph_atlas=glyph_atlas,
+                    source_image=source_image,
+                    render_preset=preset,
+                    background_color=arguments.background,
+                    color_mode=arguments.color_mode,
+                    monochrome_color=renderer.config.monochrome_color,
+                    quantize_rgb=rgb_to_xterm256,
                 )
                 frame_source = engine
                 if guidance_worker is not None:
-                    source_image = converter.load_image(arguments.image)
                     guidance_worker.submit(source_image, 0)
                     frame_source = GuidedImageFrameSource(
                         source_image,
@@ -203,10 +296,10 @@ def main(argv: list[str] | None = None) -> int:
                         guidance_worker,
                         output_width=arguments.width,
                         char_aspect_ratio=char_aspect_ratio,
-                        glyph_coverage=glyph_coverage,
+                        glyph_coverage=image_glyph_coverage or {},
                         glyph_profiles={},
                     )
-                    del source_image
+                del source_image
                 performance = RealtimePreview(frame_source, renderer, arguments.fps).run()
                 if guidance_worker is not None and frame_source.last_error:
                     print(

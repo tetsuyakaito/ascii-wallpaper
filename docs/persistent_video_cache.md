@@ -2,12 +2,15 @@
 
 Video wallpaper mode converts each source frame once, stores the finished
 1920×1080 raster video as lossless RGB H.264 in Matroska, and reuses it on later
-launches. Image wallpaper mode and `preview.py` retain their existing paths.
+launches. Image wallpaper mode and `preview.py` retain their existing playback
+paths and also honor the same render presets and `--glyph-only` option.
 
 ## Use
 
 ```sh
 .venv/bin/python wallpaper.py samples/vid1.mp4
+.venv/bin/python wallpaper.py samples/vid1.mp4 --quality balanced
+.venv/bin/python wallpaper.py samples/vid1.mp4 --quality detailed --glyph-only
 .venv/bin/python wallpaper.py samples/vid1.mp4 --rebuild-cache
 .venv/bin/python wallpaper.py samples/vid1.mp4 --live
 .venv/bin/python wallpaper.py samples/vid1.mp4 --clear-cache
@@ -17,30 +20,36 @@ The first command builds the cache on a miss, then plays it through the
 existing GTK X11/Wayland wallpaper surface. A later launch reuses the file.
 `--rebuild-cache` makes a fresh version; `--live` bypasses the cache and uses
 the existing cell-frame playback path; `--clear-cache` removes generated
-entries for that source. `--width`, `--font-size`, `--font-path`, `--color-mode`
-and `--background` still apply. Video loops by default; `--no-loop` plays once.
-Playback `--speed` and looping do not change raster pixels and therefore do not
-create duplicate cache entries.
+entries for that source. `--width`, `--font-size`, `--font-path`, `--color-mode`,
+`--background`, `--quality`, and `--glyph-only` still apply. Video loops by
+default; `--no-loop` plays once. Playback `--speed` and looping do not change
+raster pixels and therefore do not create duplicate cache entries.
 
 Cache files live under
 `$XDG_CACHE_HOME/ascii-wallpaper/pre-rendered/`, or
 `~/.cache/ascii-wallpaper/pre-rendered/` when `XDG_CACHE_HOME` is unset. Each
 source path gets its own directory. A content SHA-256, font hash, output grid,
-font and glyph settings, color and background, fit mode, algorithm versions,
-optional flow backend, and AI mode/model form the cache identity. Source
-hashing is chunked. A changed source at the same path or a relevant render
-setting creates a different cache key.
+font and glyph settings, selected render preset/quality, per-cell background
+fill mode (`--glyph-only` or default), color and background, fit mode,
+algorithm versions (including the matcher version), optional flow backend, and
+AI mode/model form the cache identity. Source hashing is chunked. A changed
+source at the same path or a relevant render setting creates a different cache
+key. The cache algorithm version is now v3; v2 and older entries do not alias
+v3 output, so the first launch after upgrading rebuilds the required variant.
 
 ## First render and cache playback
 
-On a miss, the engine calibrates the printable ASCII glyph atlas once, decodes
-the source incrementally, runs structure-tensor and optional optical-flow
-analysis, matches glyphs and colors against the original frame, rasterizes
-with the same Pygame font renderer, and encodes each finished RGB frame. The
-final matcher no longer builds a temporary brightness/color grid that it
-immediately replaces. The output grid is calculated for 1920×1080; manual
-`--width` remains available. Source timestamps are normalized to the first
-frame and written with a 1 ms Matroska time base. Audio is omitted.
+On a miss, the engine resolves the render preset (video defaults to
+`balanced`), applies its optional auto-levels and unsharp enhancement, calibrates
+the preset's glyph atlas once, decodes the source incrementally, runs
+structure-tensor and optional optical-flow analysis, matches glyphs plus
+per-cell background/foreground colors against the original frame, rasterizes
+with the same Pygame font renderer, and encodes each finished RGB frame. With
+`--glyph-only`, cell backgrounds are left transparent instead of painted; the
+preset's glyph repertoire and enhancement still apply. The output grid is
+calculated for 1920×1080; manual `--width` remains available. Source timestamps
+are normalized to the first frame and written with a 1 ms Matroska time base.
+Audio is omitted.
 
 With `GEMINI_API_KEY` set, and OpenCV available, first generation follows the
 project's existing automatic Gemini opt-in. Guidance runs asynchronously and
@@ -112,19 +121,28 @@ The repeatable benchmark is:
   --compare-cache ~/.cache/ascii-wallpaper/pre-rendered/<source>/<key>.mkv \
   --json /tmp/ascii-wallpaper-codec-comparison.json
 .venv/bin/python benchmarks/benchmark_video_cache.py \
-  --source samples/vid1.mp4 --persist-cache \
+  --source samples/vid1.mp4 --persist-cache --quality balanced \
   --json /tmp/ascii-wallpaper-video-benchmark.json
 ```
 
-`--source-frames 30` creates a temporary lossless excerpt to measure a shorter
-full-resolution generation and memory sample. `--source-only` skips the
-synthetic codec comparison. JSON and CSV output are supported; generated
-codec files and temporary caches are removed when each benchmark finishes.
+`--quality`/`--glyph-only` select the preset and background-fill mode for real
+source cache generation; the default is `balanced` for video. `--source-frames
+30` creates a temporary lossless excerpt to measure a shorter full-resolution
+generation and memory sample. `--source-only` skips the synthetic codec
+comparison. JSON and CSV output are supported; generated codec files and
+temporary caches are removed when each benchmark finishes.
 The commands above write reports to `/tmp` so they do not overwrite the
 recorded reports under `output/video_cache/`; pass `--json`/`--csv` under
 `output/` only when intentionally regenerating those tracked samples.
 
 ## Measurements on `samples/vid1.mp4`
+
+The measurements in this section were recorded with the earlier ASCII-only
+atlas, no per-cell background fill, and cache v2 or older. They remain
+historical baselines; the current video default (`balanced`, which adds
+extended glyphs and background fitting) has different glyph-matching and
+raster-encoding costs. Re-run the benchmark commands below for current-preset
+numbers instead of assuming these values still apply.
 
 The source is 736×414, 30 FPS, and 13.1 seconds. With DejaVu Sans Mono 16 px,
 the automatic output grid was 190×56 cells. The original PNG/AVI cache build
@@ -165,12 +183,13 @@ cache format changed from `.avi` to `.mkv`. An exact-settings legacy PNG/AVI
 entry with the current algorithm version is repacked from its already-rendered
 frames on the next normal launch; conversion and glyph matching are skipped.
 The old pair is removed only after the replacement has passed frame, RGB-pixel,
-timestamp, and metadata checks. The cache algorithm/matcher identity was bumped
-to v2 after guidance-aware matcher changes, so pre-v2 entries do not alias v2
-output; clear stale variants or let them be rebuilt. Other settings variants
-remain until used or cleared. `--rebuild-cache` skips this migration and
-performs a fresh raster render (a failed forced rebuild preserves the previous
-valid cache). No display resolution is silently reduced.
+timestamp, and metadata checks. The cache algorithm/matcher identity is now v3
+after the preset-aware matcher, extended glyph, and per-cell background-fill
+changes. v2 and older entries do not alias v3 output; clear stale variants or
+let them be rebuilt. Other settings and preset variants remain until used or
+cleared. `--rebuild-cache` skips migration and performs a fresh raster render
+(a failed forced rebuild preserves the previous valid cache). No display
+resolution is silently reduced.
 
 ## Visual verification
 
@@ -205,12 +224,20 @@ The complete measured reports are `output/video_cache/codec_comparison.json`,
 
 - The old PNG/AVI sample cache is approximately 618.5 MiB for 13.1 seconds. An
   exact-settings current-algorithm PNG/AVI cache is replaced by a validated
-  H.264 cache on the next normal launch; pre-v2 entries and unrelated
-  resolution/color/AI variants remain until cleared or rebuilt. New H.264
-  caches were 86% smaller in the 90-frame codec comparison; longer-clip size
-  varies with rendered content.
+  H.264 cache on the next normal launch; pre-v3 entries and unrelated
+  resolution/color/AI/preset variants remain until cleared or rebuilt. New
+  H.264 caches were 86% smaller in the 90-frame codec comparison; longer-clip
+  size varies with rendered content.
 - Glyph matching remains CPU-intensive, especially with manual widths well
-  above the automatic display-derived grid.
+  above the automatic display-derived grid. `detailed` adds up to 256 Braille
+  candidates and per-cell background fitting; cache generation can therefore
+  take noticeably longer than the historical ASCII-only measurements.
+- Extended Unicode glyphs are limited to characters the selected font can
+  rasterize distinctly. Braille patterns are synthesized from dot geometry, so
+  they remain available with fonts that lack Braille coverage.
+- Ink-only rendering is the default. `--background-fill` produces a separate
+  cache identity with painted per-cell backgrounds and more color detail, so it
+  requires its own cache build.
 - Cache decode throughput excludes GTK pixbuf presentation and compositor
   scheduling; display FPS and latency were not measured in a live desktop.
 - Matroska stores timestamps at millisecond precision. Sources with timestamps that

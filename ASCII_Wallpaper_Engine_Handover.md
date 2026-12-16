@@ -1103,3 +1103,128 @@ See `docs/persistent_video_cache.md` for measurements and limitations.
   `docs/` for updated usage and limitations. Verification: 325 tests pass,
   `compileall`/`git diff --check` clean, and short FHD/cache benchmarks ran
   end-to-end.
+
+------------------------------------------------------------------------
+
+## 22. Detailed render presets, extended glyphs, and per-cell backgrounds (2026-12-16)
+
+This wave adds `render_presets.py`, a deterministic quality-profile module shared
+by preview, wallpaper, glyph matching, and persistent video-cache identity. It
+does not replace the existing converter/AnimationEngine paths; it selects the
+glyph repertoire, optional tone enhancement, matcher tuning, and per-cell
+background behavior for the atlas matcher.
+
+### Presets and CLI
+
+- `fast`: printable ASCII, no auto-levels/unsharp enhancement.
+- `balanced`: printable ASCII plus Unicode blocks/shades, box drawing, and
+  geometric shapes; automatic levels plus moderate unsharp masking.
+- `detailed`: the balanced repertoire plus all 256 Braille patterns;
+  automatic levels plus stronger unsharp masking.
+- `preview.py` and `wallpaper.py` both accept
+  `--quality {fast,balanced,detailed}`, `--glyph-only`, and opt-in
+  `--background-fill`.
+- With no explicit `--quality`, still images default to `detailed` and video
+  inputs default to `balanced`. `resolve_quality(quality, is_video=...,
+  glyph_only=..., background_fill=...)` is the single validation/default path.
+- Colored glyph ink on an empty cell background is the default.
+  `--glyph-only` spells that default explicitly; `--background-fill` opts into
+  painted per-cell rectangles.
+- Braille characters are synthesized from Unicode dot geometry, so they work
+  even with fonts (including DejaVu Sans Mono) that lack Braille coverage.
+  Other extended glyphs that are unsupported or rasterize to identical masks
+  are filtered during atlas calibration; no cross-font symbol substitution is
+  attempted.
+
+### Matcher and rendering behavior
+
+- The atlas matcher fits a source-derived per-cell background color and a
+  foreground/ink color, rather than fitting foreground only against the fixed
+  background.
+- Flat regions prefer a blank cell instead of a dense glyph, reducing
+  unnecessary ink in skies, walls, and other smooth areas. The estimated
+  background is used internally for glyph choice even when it is not painted.
+- By default cell backgrounds remain empty; `--background-fill` opts into
+  painting the fitted background rectangles beneath glyphs. Monochrome
+  rendering keeps the fixed-background legacy path.
+- `enhance_image` applies the preset's deterministic `ImageOps.autocontrast` and
+  `ImageFilter.UnsharpMask` before matching. It changes rendered appearance, not
+  the source file.
+- Still-image animation propagates the fitted cell background through animated
+  glyphs so the background does not blink or disappear during effects.
+- The public integration points are `build_animation_engine(..., render_preset=...)`,
+  `match_image_cells(..., preset=..., background_fill=...)`, and
+  `VideoPlayback`/`VideoFrameAnalyzer(..., render_preset=...)`.
+
+### Persistent cache and packaging
+
+- `CACHE_ALGORITHM_VERSION` is now `wallpaper-ascii-raster-v3`; the matcher
+  identity is `font-atlas-pixel-and-direction-v3`. Cache
+  identity includes the selected preset metadata
+  (including glyph set and background-fill mode) in addition to source hash,
+  font, grid, color, fit, flow/AI settings, and algorithm versions.
+- v2 and older caches do not alias v3 output. They are rebuilt from source (or
+  migrated only where lossless repacking is valid); `--clear-cache` /
+  `--rebuild-cache` remain available. Expect one build per preset/background-fill
+  variant.
+- `pyproject.toml` adds `render_presets` to the flat `py-modules` list. Core
+  dependencies are unchanged: `pygame-ce`, `Pillow`, and `av`. Presets and
+  enhancement use Pillow only; no new dependency was added.
+
+### Documentation and benchmarks
+
+- Updated `README.md`, `docs/wallpaper_1080p_quality.md`,
+  `docs/linux_wallpaper_mode.md`, `docs/persistent_video_cache.md`, and
+  `docs/ai_assisted_adaptive_rendering.md` with preset usage, dynamic-range and
+  background-fill behavior, extended-glyph font filtering, video-performance
+  guidance, and v3 cache rebuild notes. Historical measurements and sections
+  1–21 above are preserved as historical baselines, not rewritten as current
+  preset results.
+- `benchmarks/compare_wallpaper_quality.py` now accepts `--quality` and
+  `--glyph-only`, renders the automatic grid with `build_animation_engine` and
+  `render_frame_rgb` (public APIs), reports preset/background-fill metadata, and
+  uses `renderer.font_path` instead of a private attribute. The legacy 80-column
+  panel remains an unpreset ASCII baseline for comparison.
+- `benchmarks/benchmark_wallpaper_video_fhd.py` accepts `--quality`/`--glyph-only`
+  for its automatic-atlas mode, passes the preset to `VideoPlayback` and
+  `VideoFrameAnalyzer`, records preset metadata, and leaves legacy/enhanced
+  80-column modes on their historical paths.
+- `benchmarks/benchmark_video_cache.py` accepts `--quality`/`--glyph-only` for
+  real-source cache generation, calibrates the preset atlas, includes preset
+  metadata in `make_render_settings`, passes `render_preset` to
+  `build_pre_rendered_video`, and reports the selected profile.
+- Default benchmark/comparison outputs remain isolated under `output/` or
+  `/tmp`; tracked historical reports are not overwritten.
+
+### Limitations
+
+- Extended Unicode blocks/box/geometric glyphs need font support and may be
+  filtered. Braille patterns are synthesized from dot geometry and do not
+  require font support. Glyph counts printed by the CLI reflect the calibrated
+  atlas rather than the requested charset size.
+- Detailed/Braille matching and per-cell background fitting are slower than the
+  earlier ASCII-only path, especially for live video. Use `balanced`/`fast`, a
+  smaller `--width`, or the persistent cache for smoother playback.
+- Opt-in per-cell backgrounds increase raster color detail and can increase
+  lossless cache size; the default is ink-only glyph rendering.
+- Preset or background-fill changes require a new cache identity and therefore
+  a rebuild.
+
+### Verification
+
+The baseline before this wave was 325 passing tests; after the preset/matcher/
+Braille/renderer/cache integration, the suite passes **398 tests** without
+dummy SDL environment variables. Run `.venv/bin/python -m pytest -q` for the
+current checkout (headless runs may set `SDL_AUDIODRIVER=dummy
+SDL_VIDEODRIVER=dummy`). `compileall` and `git diff --check` are clean, and
+`pyproject.toml` registers `render_presets`.
+
+The default output is colored glyph ink on an empty background. On the attached
+700×611 bright-hair reference image at 160 columns, the old ASCII atlas produced
+52.5% `@` glyphs; the detailed glyph-only preset produced 0% `@` with the hair
+silhouette/spikes visible and no painted cell backgrounds (92.8% blank cells).
+The optional `--background-fill` variant instead renders a colored low-frequency
+background and measured mean absolute RGB error about 18.3 versus the source
+(old ASCII atlas: about 121.6). Artifacts are in
+`output/wallpaper_detail_quality/final/` (local, gitignored), including
+`goku_detailed_glyph_only.png` and `source_vs_glyph_only.png`.

@@ -217,6 +217,189 @@ def test_real_256color_rendering_matches_quantized_truecolor(
     assert palette_pixels == truecolor_pixels
 
 
+def _pixel(pixels: bytes, width: int, x: int, y: int) -> tuple[int, int, int]:
+    start = (y * width + x) * 3
+    return tuple(pixels[start:start + 3])
+
+
+def _cell_contains_color(
+    pixels: bytes,
+    width: int,
+    slot_width: int,
+    slot_height: int,
+    column: int,
+    row: int,
+    color: tuple[int, int, int],
+) -> bool:
+    for y in range(row * slot_height, (row + 1) * slot_height):
+        for x in range(column * slot_width, (column + 1) * slot_width):
+            if _pixel(pixels, width, x, y) == color:
+                return True
+    return False
+
+
+def test_real_braille_and_block_glyphs_render_and_reuse_cached_masks(
+    runtime_environment,
+) -> None:
+    glyphs = ("█", "░", "▀", "─", "╬", "●", "⣿", "⠁")
+    frame = SimpleNamespace(
+        cells=[[converter.RenderedCell(glyph, 255, 255, 255) for glyph in glyphs]]
+    )
+    space_frame = SimpleNamespace(
+        cells=[[converter.RenderedCell(" ", 255, 255, 255) for _ in glyphs]]
+    )
+
+    with PygameRenderer(
+        RendererConfig(resolution=(1, 1), font_size=16)
+    ) as renderer:
+        cell_width, cell_height = renderer.cell_metrics
+        renderer.resize_window((cell_width * len(glyphs), cell_height))
+
+        glyph_pixels, width, height = renderer.render_frame_rgb(frame)
+        assert (width, height) == (cell_width * len(glyphs), cell_height)
+        assert renderer.glyph_cache.misses == len(glyphs)
+        hits_after_first = renderer.glyph_cache.hits
+
+        repeated_pixels, _, _ = renderer.render_frame_rgb(frame)
+        assert repeated_pixels == glyph_pixels
+        assert renderer.glyph_cache.misses == len(glyphs)
+        assert renderer.glyph_cache.hits == hits_after_first + len(glyphs)
+
+        space_pixels, _, _ = renderer.render_frame_rgb(space_frame)
+        assert space_pixels != glyph_pixels
+        assert any(glyph_pixels)
+
+        # The font has no Braille coverage, so distinct patterns must come from
+        # synthesized dot geometry rather than a shared missing-glyph box.
+        braille_pixels = []
+        for braille in ("⠁", "⠂", "⡀", "⣿"):
+            braille_frame = SimpleNamespace(
+                cells=[[converter.RenderedCell(braille, 255, 255, 255)]]
+            )
+            braille_pixels.append(renderer.render_frame_rgb(braille_frame)[0])
+        assert len(set(braille_pixels)) == len(braille_pixels)
+        assert all(any(pixels) for pixels in braille_pixels)
+
+        blank_frame = SimpleNamespace(
+            cells=[[converter.RenderedCell("⠀", 255, 255, 255)]]
+        )
+        blank_pixels, _, _ = renderer.render_frame_rgb(blank_frame)
+        assert blank_pixels == space_pixels
+
+
+def test_real_truecolor_cell_background_fill_matches_rasterize(
+    runtime_environment,
+) -> None:
+    cells = (
+        (
+            converter.RenderedCell(" ", 0, 0, 0, (10, 20, 30)),
+            converter.RenderedCell(" ", 0, 0, 0, (40, 50, 60)),
+            converter.RenderedCell("░", 255, 255, 255, (90, 80, 70)),
+        ),
+        (
+            converter.RenderedCell(" ", 0, 0, 0, None),
+            converter.RenderedCell("─", 255, 255, 255, (5, 6, 7)),
+            converter.RenderedCell(" ", 0, 0, 0, (0, 0, 0)),
+        ),
+    )
+    frame = SimpleNamespace(cells=cells)
+
+    with PygameRenderer(
+        RendererConfig(
+            resolution=(1, 1), font_size=16, background_color=(0, 0, 0)
+        )
+    ) as renderer:
+        cell_width, cell_height = renderer.cell_metrics
+        size = (cell_width * 3, cell_height * 2)
+        renderer.resize_window(size)
+
+        pixels, width, height = renderer.render_frame_rgb(frame)
+        assert (width, height) == size
+        assert _pixel(pixels, width, 0, 0) == (10, 20, 30)
+        assert _pixel(pixels, width, cell_width, 0) == (40, 50, 60)
+        assert _cell_contains_color(
+            pixels, width, cell_width, cell_height, 2, 0, (90, 80, 70)
+        )
+        assert _pixel(pixels, width, 0, cell_height) == (0, 0, 0)
+        assert _cell_contains_color(
+            pixels, width, cell_width, cell_height, 1, 1, (5, 6, 7)
+        )
+        assert _pixel(pixels, width, 2 * cell_width, cell_height) == (0, 0, 0)
+
+        image = renderer.rasterize_frame(frame, size)
+        assert image.size == size
+        assert image.tobytes() == pixels
+
+
+def test_real_256color_cell_background_matches_quantized_truecolor(
+    runtime_environment,
+) -> None:
+    background = (238, 12, 52)
+    foreground = (250, 10, 10)
+    quantized_background = rgb_to_xterm256(background)
+    quantized_foreground = rgb_to_xterm256(foreground)
+    raw_cells = [[
+        converter.RenderedCell(" ", 0, 0, 0, background),
+        converter.RenderedCell("░", *foreground, background),
+        converter.RenderedCell("#", *background, background),
+    ]]
+    quantized_cells = [[
+        converter.RenderedCell(" ", 0, 0, 0, quantized_background),
+        converter.RenderedCell("░", *quantized_foreground, quantized_background),
+        converter.RenderedCell("#", *quantized_background, quantized_background),
+    ]]
+    raw_frame = SimpleNamespace(cells=raw_cells)
+    quantized_frame = SimpleNamespace(cells=quantized_cells)
+
+    with PygameRenderer(
+        RendererConfig(
+            resolution=(1, 1), font_size=16, color_mode="256color"
+        )
+    ) as palette:
+        cell_width, cell_height = palette.cell_metrics
+        size = (cell_width * 3, cell_height)
+        palette.resize_window(size)
+        palette_pixels, palette_width, palette_height = (
+            palette.render_frame_rgb(raw_frame)
+        )
+        assert _pixel(palette_pixels, palette_width, 0, 0) == quantized_background
+
+    with PygameRenderer(
+        RendererConfig(
+            resolution=(1, 1), font_size=16, color_mode="truecolor"
+        )
+    ) as truecolor:
+        truecolor.resize_window(size)
+        truecolor_pixels, truecolor_width, truecolor_height = (
+            truecolor.render_frame_rgb(quantized_frame)
+        )
+
+    assert (palette_width, palette_height) == (
+        truecolor_width,
+        truecolor_height,
+    )
+    assert palette_pixels == truecolor_pixels
+
+
+def test_real_unicode_charset_coverage_and_atlas_accept_blocks_and_braille(
+    runtime_environment,
+) -> None:
+    charset = " ░▒▓█─╬●⣿⡀⠁⠀"
+    with PygameRenderer(
+        RendererConfig(resolution=(80, 40), font_size=16)
+    ) as renderer:
+        coverage = renderer.calibrate_glyph_coverage(charset)
+        assert set(coverage) == set(charset)
+        assert coverage["⣿"] > coverage["⠁"] > coverage["⠀"] == 0.0
+        assert coverage["█"] > coverage["⠀"]
+
+        atlas = renderer.calibrate_glyph_atlas(charset)
+        assert atlas.entries
+        assert set(atlas.charset) <= set(charset)
+        assert {"⣿", "⡀", "⠁"} <= set(atlas.charset)
+        assert renderer.calibrate_glyph_atlas(charset) is atlas
+
+
 def test_real_close_clears_glyph_atlas_and_subsystems(
     runtime_environment,
 ) -> None:

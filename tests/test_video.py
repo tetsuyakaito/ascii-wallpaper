@@ -21,6 +21,7 @@ from video_playback import VideoPlayback
 from video_source import VideoFrame, VideoSource, VideoSourceError
 from video_analysis import DirectionCell, GlyphProfile, VideoFrameAnalyzer, analyze_directions
 import converter
+from render_presets import PRESETS, resolve_quality
 from scene_guidance import GuidanceGrid, guidance_to_grid, parse_guidance
 from glyph_matching import GlyphAtlas, GlyphAtlasEntry
 
@@ -338,6 +339,116 @@ def _guidance_atlas_fixture():
     image = Image.new("RGB", (2, 2), (0, 0, 0))
     image.putdata([(255, 0, 0), (0, 255, 0), (255, 0, 0), (0, 255, 0)])
     return atlas, image
+
+
+def _half_block_atlas() -> GlyphAtlas:
+    return GlyphAtlas((
+        GlyphAtlasEntry(
+            " ", bytes(4), 0.0, 0.0, 0.0, 0.0,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+        GlyphAtlasEntry(
+            "▀", bytes((255, 255, 0, 0)), 0.5, 0.0, 0.6, 0.2,
+            (0.5, 0.0), (0.5, 0.5), (2, 2),
+        ),
+    ), (2, 2), "test-font", 12, True)
+
+
+def _half_block_image() -> Image.Image:
+    image = Image.new("RGB", (4, 4), (20, 20, 20))
+    draw = ImageDraw.Draw(image)
+    for row in range(0, 4, 2):
+        draw.line((0, row, 3, row), fill=(235, 235, 235), width=1)
+    return image
+
+
+def _blank_cell_frame(_image, **_kwargs):
+    return [[converter.RenderedCell(" ", 0, 0, 0) for _ in range(2)] for _ in range(2)]
+
+
+def test_analyzer_passes_render_preset_and_background_fill_to_matcher(monkeypatch) -> None:
+    atlas, image = _guidance_atlas_fixture()
+    preset = PRESETS["balanced"]
+    seen = {}
+
+    def spy(_image, cells, _atlas, **kwargs):
+        seen.update(kwargs)
+        return [list(row) for row in cells], 0.0
+
+    monkeypatch.setattr("glyph_matching.match_image_cells", spy)
+    analyzer = VideoFrameAnalyzer(
+        output_width=1,
+        char_aspect_ratio=.5,
+        temporal_stability=False,
+        directional_rendering=False,
+        glyph_atlas=atlas,
+        render_preset=preset,
+        convert_frame=lambda *_args, **_kwargs: [
+            [converter.RenderedCell(" ", 0, 0, 0)]
+        ],
+    )
+    analyzer.convert(image)
+    assert seen["preset"] is preset
+    assert seen["background_fill"] is True
+
+
+def test_playback_with_render_preset_fills_backgrounds_and_keeps_unicode_glyphs() -> None:
+    preset = PRESETS["balanced"]
+    atlas = _half_block_atlas()
+    image = _half_block_image()
+    source = FakeSource([0.0])
+    source.frames = [VideoFrame(image, 0.0, 0)]
+    renderer = FakeRenderer()
+    clock = FakeClock()
+    playback = VideoPlayback(
+        source,
+        renderer,
+        output_width=2,
+        char_aspect_ratio=.5,
+        clock=clock,
+        sleeper=clock.sleep,
+        convert_frame=_blank_cell_frame,
+        temporal_stability=False,
+        glyph_profiles={"L": GlyphProfile("L", .5, 0.0, .2)},
+        glyph_atlas=atlas,
+        render_preset=preset,
+    )
+    # The calibrated atlas owns selection; profiles must remain uncalibrated.
+    assert playback.analyzer.glyph_profiles == {}
+    assert playback.analyzer.render_preset is preset
+    assert playback.analyzer.background_fill is True
+
+    stats = playback.run()
+    assert stats.frames_rendered == 1
+    cells = renderer.frames[0].cells
+    assert all(cell.character == "▀" for row in cells for cell in row)
+    assert all(cell.background is not None for row in cells for cell in row)
+
+
+def test_render_preset_keeps_guidance_glyph_family_selection() -> None:
+    atlas, image = _guidance_atlas_fixture()
+    preset = PRESETS["balanced"]
+    analyzer = VideoFrameAnalyzer(
+        output_width=1,
+        char_aspect_ratio=.5,
+        temporal_stability=False,
+        directional_rendering=False,
+        glyph_atlas=atlas,
+        render_preset=preset,
+        convert_frame=lambda *_args, **_kwargs: [
+            [converter.RenderedCell(" ", 0, 0, 0)]
+        ],
+    )
+    unguided = analyzer.convert(image)
+    assert unguided[0][0].character == "L"
+    analyzer.set_guidance_grid(GuidanceGrid(
+        importance=((1.0,),),
+        detail=((1.0,),),
+        glyph_family=(("texture",),),
+    ))
+    guided = analyzer.convert(image)
+    assert guided[0][0].character == "R"
+    assert guided[0][0].background is not None
 
 
 @pytest.mark.parametrize("directional_rendering", [False, True])

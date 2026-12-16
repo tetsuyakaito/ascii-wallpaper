@@ -23,6 +23,7 @@ av = pytest.importorskip("av")
 
 from cached_video_playback import CachedVideoPlayback
 from glyph_matching import PRINTABLE_ASCII, GlyphAtlas, GlyphAtlasEntry
+from render_presets import PRESETS, resolve_quality
 from video_cache import (
     CACHE_ALGORITHM_VERSION,
     GLYPH_MATCHER_VERSION,
@@ -78,14 +79,63 @@ def _atlas() -> GlyphAtlas:
     )
 
 
-def _settings() -> dict:
+def _unicode_atlas() -> GlyphAtlas:
+    """Atlas whose only ink glyph is the Unicode upper-half block."""
+    return GlyphAtlas(
+        (
+            GlyphAtlasEntry(" ", bytes(4), 0.0, 0.0, 0.0, 0.0, (0.0, 0.0), (0.0, 0.0), (2, 2)),
+            GlyphAtlasEntry(
+                "▀", bytes((255, 255, 0, 0)), 0.5, 0.0, 0.6, 0.2,
+                (0.5, 0.0), (0.5, 0.5), (2, 2),
+            ),
+        ),
+        (2, 2),
+        "test-font.ttf",
+        12,
+        True,
+    )
+
+
+@pytest.fixture
+def half_block_video(tmp_path: Path) -> Path:
+    """Source frames whose rows alternate light/dark every three pixels."""
+    path = tmp_path / "half-block.mkv"
+    container = av.open(str(path), mode="w", format="matroska")
+    stream = container.add_stream("ffv1", rate=10)
+    stream.codec_context.width = 32
+    stream.codec_context.height = 24
+    stream.codec_context.pix_fmt = "bgr0"
+    stream.time_base = Fraction(1, 1000)
+    image = Image.new("RGB", (32, 24))
+    draw = ImageDraw.Draw(image)
+    # 24 source rows resize to 8 matcher rows (four 2-row cells): light top
+    # half, dark bottom half in every cell.
+    for band in range(8):
+        fill = (235, 235, 235) if band % 2 == 0 else (20, 20, 20)
+        draw.rectangle((0, band * 3, 31, band * 3 + 2), fill=fill)
+    for index, pts in enumerate((0, 100)):
+        frame = av.VideoFrame.from_image(image)
+        frame.pts = pts
+        frame.time_base = Fraction(1, 1000)
+        for packet in stream.encode(frame):
+            container.mux(packet)
+    for packet in stream.encode():
+        container.mux(packet)
+    container.close()
+    return path
+
+
+def _settings(render_preset=None) -> dict:
     return {
-        "algorithm_version": "test-v1",
+        "algorithm_version": CACHE_ALGORITHM_VERSION,
         "source_dimensions": [32, 24],
         "output_resolution": [32, 24],
         "output_grid": [8, 4],
         "font": {"path": "test-font.ttf", "size": 12},
-        "glyphs": {"charset": " #"},
+        "glyphs": {
+            "charset": render_preset.charset if render_preset is not None else " #",
+            "matcher": GLYPH_MATCHER_VERSION,
+        },
         "color": {
             "mode": "truecolor",
             "background": [0, 0, 0],
@@ -93,6 +143,9 @@ def _settings() -> dict:
             "reconstruction": False,
         },
         "geometry": {"char_aspect_ratio": 0.5, "fit": "centered-contain", "crop": False},
+        "render": (
+            render_preset.as_metadata() if render_preset is not None else None
+        ),
         "direction": {"enabled": True},
         "temporal_stability": {"enabled": True},
         "ai_guidance": False,
@@ -127,6 +180,20 @@ class RasterRenderer:
         self.digest.update(image.tobytes())
         self.raster_refs.append(weakref.ref(image))
         return image
+
+
+class CellRecordingRenderer(RasterRenderer):
+    """Raster renderer that also retains the cells handed to it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cell_frames = []
+
+    def rasterize_frame(self, frame, resolution):
+        self.cell_frames.append(
+            tuple(tuple(cell for cell in row) for row in frame.cells)
+        )
+        return super().rasterize_frame(frame, resolution)
 
 
 def test_identity_uses_incremental_source_hash_and_render_settings(
@@ -654,6 +721,116 @@ def test_generation_removes_stale_temporary_files(
     assert was_hit is False and stats.frames == 4
     assert not stale_video.exists()
     assert entry.video_path.exists()
+
+
+def test_cache_build_with_preset_uses_background_fill_and_unicode_glyphs(
+    tmp_path: Path, half_block_video: Path
+) -> None:
+    preset = PRESETS["balanced"]
+    settings = _settings(preset)
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(half_block_video, settings)
+    renderer = CellRecordingRenderer()
+
+    entry, stats, hit = build_pre_rendered_video(
+        cache,
+        identity,
+        settings,
+        renderer,
+        _unicode_atlas(),
+        render_preset=preset,
+    )
+
+    assert hit is False
+    assert stats.frames == 2
+    cells = [
+        cell for frame in renderer.cell_frames for row in frame for cell in row
+    ]
+    assert cells
+    assert {cell.character for cell in cells} == {"▀"}
+    assert all(cell.background is not None for cell in cells)
+    assert entry.metadata["settings"]["render"] == preset.as_metadata()
+    assert entry.metadata["settings"]["render"]["background_fill"] is True
+    assert entry.metadata["settings"]["glyphs"]["charset"] == preset.charset
+
+
+def test_cache_build_derives_render_preset_from_settings(
+    tmp_path: Path, half_block_video: Path, monkeypatch
+) -> None:
+    import video_analysis
+
+    preset = PRESETS["balanced"]
+    settings = _settings(preset)
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(half_block_video, settings)
+    seen = {}
+    real_analyzer = video_analysis.VideoFrameAnalyzer
+
+    class SpyAnalyzer(real_analyzer):
+        def __init__(self, **kwargs) -> None:
+            seen["preset"] = kwargs.get("render_preset")
+            super().__init__(**kwargs)
+
+    monkeypatch.setattr(video_analysis, "VideoFrameAnalyzer", SpyAnalyzer)
+    entry, stats, hit = build_pre_rendered_video(
+        cache, identity, settings, RasterRenderer(), _unicode_atlas()
+    )
+
+    assert hit is False and stats.frames == 2
+    assert seen["preset"] == preset
+
+
+def test_quality_presets_and_glyph_only_have_distinct_cache_keys(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    font = tmp_path / "test.ttf"
+    font.write_bytes(b"font bytes")
+    common = dict(
+        source_size=(32, 24),
+        grid_size=(8, 4),
+        output_resolution=(32, 24),
+        font_path=font,
+        font_size=12,
+        antialias=True,
+        cell_size=(2, 2),
+        color_mode="truecolor",
+        background_color=(0, 0, 0),
+        monochrome_color=(230, 230, 230),
+        char_aspect_ratio=0.5,
+        width_override=None,
+    )
+    balanced = PRESETS["balanced"]
+    detailed = PRESETS["detailed"]
+    glyph_only = resolve_quality("balanced", is_video=True, glyph_only=True)
+    settings_balanced = make_render_settings(
+        **common, charset=balanced.charset, render_preset=balanced
+    )
+    settings_detailed = make_render_settings(
+        **common, charset=detailed.charset, render_preset=detailed
+    )
+    settings_glyph_only = make_render_settings(
+        **common, charset=glyph_only.charset, render_preset=glyph_only
+    )
+
+    assert settings_balanced["render"] == balanced.as_metadata()
+    assert settings_glyph_only["render"]["background_fill"] is False
+    assert settings_balanced["glyphs"]["charset"] == balanced.charset
+
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    keys = {
+        cache.identify(vfr_video, settings_balanced).key,
+        cache.identify(vfr_video, settings_detailed).key,
+        cache.identify(vfr_video, settings_glyph_only).key,
+    }
+    assert len(keys) == 3
+
+    # A v2 identity (old algorithm and matcher versions) must never alias v3.
+    old = json.loads(json.dumps(settings_balanced))
+    old["algorithm_version"] = "wallpaper-ascii-raster-v2"
+    old["glyphs"]["matcher"] = "font-atlas-pixel-and-direction-v2"
+    assert cache.identify(vfr_video, old).key != cache.identify(
+        vfr_video, settings_balanced
+    ).key
 
 
 def test_probe_encoder_available_in_test_environment() -> None:

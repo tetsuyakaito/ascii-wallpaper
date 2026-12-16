@@ -14,6 +14,7 @@ if str(PROJECT_ROOT) not in sys.path:
 
 import color_utils
 import converter
+import render_presets
 
 
 @pytest.fixture
@@ -115,6 +116,48 @@ def test_character_mapping_rejects_empty_or_single_character_palettes(
 def test_character_mapping_rejects_duplicate_palette_characters() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         converter.map_brightness_to_character(128, "aba")
+
+
+@pytest.mark.parametrize(
+    "character",
+    ["█", "░", "▀", "─", "╬", "═", "●", "◊", "⣿", "⠁", "⠀"],
+)
+def test_rendered_cell_accepts_extended_unicode_glyphs(character: str) -> None:
+    cell = converter.RenderedCell(character, 10, 20, 30, (40, 50, 60))
+    assert cell.character == character
+    assert cell.background == (40, 50, 60)
+    assert converter.RenderedCell(character, 10, 20, 30).background is None
+
+
+def test_charset_validation_accepts_extended_and_braille_presets() -> None:
+    charsets = (
+        " ░▒▓█",
+        " ⠀⠁⣿",
+        render_presets.GLYPHSETS["extended"],
+        render_presets.GLYPHSETS["braille"],
+    )
+    for charset in charsets:
+        assert len(set(charset)) == len(charset)
+        # Mapping exercises the shared charset validation at both endpoints.
+        assert converter.map_brightness_to_character(0, charset) in charset
+        assert converter.map_brightness_to_character(255, charset) in charset
+
+
+def test_charset_validation_still_rejects_control_characters() -> None:
+    for charset in ("ab\n", "ab\r", "ab\x00", "ab\x7f"):
+        with pytest.raises(ValueError, match="newline|control"):
+            converter.map_brightness_to_character(128, charset)
+
+
+def test_convert_image_accepts_braille_charset_and_preserves_cells() -> None:
+    image = Image.new("RGB", (4, 2), (0, 0, 0))
+    cells = converter.convert_image_to_cells(
+        image, output_width=4, charset="⣿ ", char_aspect_ratio=1
+    )
+    assert cells
+    assert {cell.character for row in cells for cell in row} <= {"⣿", " "}
+    assert cells[0][0].character == "⣿"
+    assert converter.render_cells(cells, "monochrome") == "⣿⣿⣿⣿\n⣿⣿⣿⣿"
 
 
 def test_load_valid_jpeg_and_png(image_factory) -> None:

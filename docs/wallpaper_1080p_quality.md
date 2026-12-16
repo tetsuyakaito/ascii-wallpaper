@@ -7,29 +7,62 @@ video uses 190×56 cells. The portrait pink-cat sample uses 49×56 cells so the
 full image remains visible without cropping or stretching. Pass `--width N` to
 override the automatic column count.
 
-The wallpaper-only glyph atlas rasterizes printable ASCII (codepoints 32–126)
-with the selected font and antialias setting. Unsupported and identical masks
-are removed, and remaining glyphs are ordered by measured ink coverage. Image
-wallpapers use pixel-matched base cells before entering the existing
-`AnimationEngine`; video frames use the same matcher after the existing
+The glyph atlas rasterizes candidate glyphs with the selected font and
+antialias setting. Unsupported and identical masks are removed, and remaining
+glyphs are ordered by measured ink coverage. The matcher fits both a per-cell
+background color and foreground ink color, and prefers blank cells for flat
+regions instead of forcing dense glyphs there. Only glyph ink is painted by
+default; cell backgrounds remain empty. `--background-fill` opts into painted
+is drawn and the rest of each cell stays transparent to the configured
+background. Image wallpapers use pixel-matched base cells before entering the
+existing `AnimationEngine`; video frames use the same matcher after the existing
 direction/flow analysis and go directly to the renderer. Video never uses
 `AnimationEngine`. The matcher uses font-mask RGB error, local orientation and
 texture; it ranks masks at half-cell resolution, then fits the selected glyph's
-foreground color from the full-resolution cell. Cell backgrounds remain
-transparent to the configured wallpaper background.
+background and foreground colors from the full-resolution cell.
+
+Three render presets control glyph repertoire, dynamic-range enhancement, and
+matcher tuning. Still images default to `detailed`; video defaults to
+`balanced`. Both `preview.py` and `wallpaper.py` accept
+`--quality {fast,balanced,detailed}`, `--glyph-only`, and opt-in
+`--background-fill`.
+
+| Preset | Glyph repertoire | Enhancement before matching | Background fill |
+| --- | --- | --- | --- |
+| `fast` | Printable ASCII | None | Off (opt in with `--background-fill`) |
+| `balanced` | ASCII + Unicode blocks/shades, box drawing, geometric shapes | Auto-levels + moderate unsharp mask | Off (opt in with `--background-fill`) |
+| `detailed` | Balanced repertoire + all 256 Braille patterns | Auto-levels + stronger unsharp mask | Off (opt in with `--background-fill`) |
+
+Auto-levels stretch the source frame's dynamic range (luminance/highlights)
+deterministically before glyph selection; the unsharp mask restores local edge
+contrast that sub-cell averaging would otherwise soften. Neither modifies the
+source file.
+Extended Unicode glyphs are included only when the active font rasterizes a
+distinct non-empty mask for them; symbols or boxes are never substituted across
+fonts. Braille patterns are synthesized from Unicode dot geometry, so they work
+even with fonts such as DejaVu Sans Mono that lack Braille coverage.
+Colored glyph ink on an empty background is the default. `--glyph-only` is
+kept as an explicit spelling of that default; `--background-fill` opts into
+painted cell backgrounds, which can be useful for high-key photographs but is a
+separate cache identity and changes the project's ink-only look.
 
 Atlas and vector-ready mask data are cached by font file, font size,
-antialiasing, cell size, and candidate set. NumPy accelerates candidate
-scoring when it is installed; a Pillow/Python fallback remains available.
-NumPy was already present in the measured virtualenv and was not added to core
-requirements. The fallback is functionally supported but is substantially
-slower for a full-screen grid.
+antialiasing, cell size, and candidate charset (preset). NumPy accelerates
+candidate scoring when it is installed; a Pillow/Python fallback remains
+available. NumPy was already present in the measured virtualenv and was not
+added to core requirements. The fallback is functionally supported but is
+substantially slower for a full-screen grid. No new dependencies were added;
+Pillow remains the only image-processing dependency for presets and
+enhancement.
 
 ## Usage
 
 ```sh
 .venv/bin/python wallpaper.py samples/img2.jpg
+.venv/bin/python wallpaper.py samples/img2.jpg --quality detailed
+.venv/bin/python wallpaper.py samples/img2.jpg --glyph-only
 .venv/bin/python wallpaper.py samples/vid1.mp4            # loops by default
+.venv/bin/python wallpaper.py samples/vid1.mp4 --quality balanced
 .venv/bin/python wallpaper.py samples/vid1.mp4 --no-loop   # play once
 .venv/bin/python wallpaper.py samples/vid1.mp4 --width 80
 ```
@@ -38,31 +71,40 @@ The preview command and its default width remain unchanged (`preview.py`
 video looping stays opt-in with `--loop`). Wallpaper mode uses the automatic
 grid by default, supports manual `--width`, and contain-fits the rendered frame
 so the source aspect ratio is preserved. Explicit widths larger than the
-screen are honored and use the renderer's existing fit scale. Video wallpaper
-also accepts `--fps`, `--font-size`, `--font-path`, `--color-mode`,
-`--background`, `--speed`, and the cache flags `--rebuild-cache`, `--live`,
-and `--clear-cache`; optional Gemini guidance follows `GEMINI_API_KEY` and can
-be disabled with `--no-ai-guidance`. See
-[`persistent_video_cache.md`](persistent_video_cache.md) for cache behavior.
+screen are honored and use the renderer's existing fit scale. Both commands
+accept `--quality` and `--glyph-only`; video wallpaper also accepts `--fps`,
+`--font-size`, `--font-path`, `--color-mode`, `--background`, `--speed`, and
+the cache flags `--rebuild-cache`, `--live`, and `--clear-cache`; optional
+Gemini guidance follows `GEMINI_API_KEY` and can be disabled with
+`--no-ai-guidance`. See
+[`persistent_video_cache.md`](persistent_video_cache.md) for cache behavior,
+including the v3 cache identity that includes preset and background fill.
 
 ## Visual comparison
 
 Recreate the same-font 80-column and automatic-grid renders without replacing
-existing outputs:
+existing outputs. The updated render accepts the same preset flags as the
+commands:
 
 ```sh
-.venv/bin/python benchmarks/compare_wallpaper_quality.py samples/img2.jpg
+.venv/bin/python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality detailed
+.venv/bin/python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality balanced --glyph-only
 ```
 
 The comparison script refuses to overwrite files already in its output
 directory and writes to a `wallpaper_1080p_quality_run` directory inside
-`output/` by default, so the recorded files below are not replaced. The
-recorded sample used `samples/img2.jpg` (1179×2556),
-DejaVu Sans Mono 16 px, a black background, truecolor, and a 1920×1080 target.
-The previous render used 80×91 cells; the automatic render used 49×56 cells.
-Mean absolute RGB error against the contained source panel was 6.96 for the
-previous output and 6.25 for the updated output (about a 10.2% reduction).
-The output files are under `output/wallpaper_1080p_quality/after_optimizations/`:
+`output/` by default, so the recorded files below are not replaced. Its
+metrics record the selected quality and background-fill mode.
+
+The following measurement is a historical ASCII-only baseline recorded before
+the preset system. It used `samples/img2.jpg` (1179×2556), DejaVu Sans Mono
+16 px, a black background, truecolor, and a 1920×1080 target. The previous
+render used 80×91 cells; the automatic render used 49×56 cells. Mean absolute
+RGB error against the contained source panel was 6.96 for the previous output
+and 6.25 for the updated output (about a 10.2% reduction). Re-run the commands
+above for current-preset numbers rather than assuming these values still
+apply. The historical output files are under
+`output/wallpaper_1080p_quality/after_optimizations/`:
 
 - `original_image.jpg` and `original_fhd_panel.png`
 - `previous_80_ascii.png`
@@ -83,20 +125,26 @@ Run the reproducible three-mode benchmark at 1920×1080:
 
 ```sh
 .venv/bin/python benchmarks/benchmark_wallpaper_video_fhd.py samples/vid1.mp4 --frames 30 \
+  --quality balanced \
   --json /tmp/ascii-wallpaper-video-benchmark.json \
   --csv /tmp/ascii-wallpaper-video-benchmark.csv
 ```
 
 It compares legacy 80-column rendering, Living-ASCII-enhanced 80-column
-rendering, and the automatic 190×56 glyph-atlas mode. It warms each mode,
-decodes incrementally, times conversion/direction/flow/glyph matching/color
-reconstruction/rendering and playback, and reports frame drops, latency, CPU
-time and process peak RSS. Memory is measured in an isolated child process for
-each mode. The benchmark uses Pygame software rendering and does not time GTK
-pixbuf transfer or compositor presentation. GPU utilization is not sampled.
+rendering, and the automatic display-derived glyph-atlas mode. The glyph-atlas
+mode uses the selected preset's charset and background-fill behavior (the
+video default is `balanced`). It warms each mode, decodes incrementally, times
+conversion/direction/flow/glyph matching/color reconstruction/rendering and
+playback, and reports frame drops, latency, CPU time and process peak RSS.
+Memory is measured in an isolated child process for each mode. The benchmark
+uses Pygame software rendering and does not time GTK pixbuf transfer or
+compositor presentation. GPU utilization is not sampled.
 
-On this environment, `samples/vid1.mp4` (736×414, 30 FPS), 30 frames per mode,
-DejaVu Sans Mono 16 px measured:
+The table below is a historical baseline measured with the earlier
+ASCII-only atlas and no per-cell background fill, before render presets
+existed. Current `balanced`/`detailed` presets add extended or Braille
+candidates and background fitting, so rerun the command for comparable
+numbers instead of treating these as current defaults.
 
 | Mode | Grid | FPS | Dropped | Decode ms | Conversion ms | Direction ms | Flow ms | Glyph match ms | Color fit ms | Render ms | Total processing ms | Latency ms | CPU (% of one core) | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -120,3 +168,25 @@ The recorded benchmark outputs are saved as
 above writes to `/tmp` so it does not overwrite those tracked reports.
 These are measurements from this environment only, not general performance
 claims.
+
+## Limitations
+
+- Extended Unicode coverage depends on the selected font; Braille is synthesized. Glyphs
+  the font does not support, or that rasterize to duplicate masks, are omitted;
+  there is no fallback substitution across fonts.
+- `detailed` includes 256 Braille patterns and is intentionally the slowest
+  matcher. Live video may not sustain real-time playback at large grids; use
+  `--quality balanced`, `--quality fast`, or a smaller `--width` when playback
+  fluidity matters more than maximum detail.
+- Auto-levels and unsharp masking are deterministic visual enhancements. They
+  can change contrast and highlight clipping versus the source image; use
+  `--quality fast` to skip them.
+- Per-cell background fill increases the amount of encoded raster detail.
+  Lossless cache files may therefore grow, and `--glyph-only` produces a more
+  compact, transparent-ink raster.
+- The cache algorithm identity is now v3 and includes the selected preset and
+  background-fill mode. v2 and older entries do not alias v3 output; expect
+  one cache rebuild per preset/background-fill variant after upgrading.
+- The historical measurements above were recorded before presets and per-cell
+  background fill. They remain useful baselines, not predictions for the new
+  default configurations.

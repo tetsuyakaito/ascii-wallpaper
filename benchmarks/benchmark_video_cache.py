@@ -5,6 +5,8 @@ Codec-only run (synthetic raster frames are generated before timing):
 
 Full decode/conversion/raster cache benchmark:
     .venv/bin/python benchmarks/benchmark_video_cache.py --source samples/vid1.mp4
+    .venv/bin/python benchmarks/benchmark_video_cache.py --source samples/vid1.mp4 \
+        --quality detailed --glyph-only
 
 The real-source mode writes only under a temporary cache directory. It does
 not replace or clear a user's normal cache entries.
@@ -37,6 +39,8 @@ import sys
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from render_presets import QUALITY_CHOICES, resolve_quality
 
 
 def _current_rss_bytes() -> int:
@@ -510,7 +514,12 @@ def benchmark_codecs(frame_count: int) -> dict[str, Any]:
 
 
 def benchmark_real_cache(
-    source_path: Path, font_size: int, *, persist_cache: bool
+    source_path: Path,
+    font_size: int,
+    *,
+    persist_cache: bool,
+    quality: str | None = None,
+    glyph_only: bool = False,
 ) -> dict[str, Any]:
     from converter import calculate_character_aspect_ratio
     from renderer import PygameRenderer, RendererConfig
@@ -523,6 +532,7 @@ def benchmark_real_cache(
     from video_source import VideoSource
     from wallpaper_quality import calculate_wallpaper_grid
 
+    preset = resolve_quality(quality, is_video=True, glyph_only=glyph_only)
     memory = ProcessRSSMonitor()
     memory.start()
     renderer = PygameRenderer(RendererConfig(
@@ -553,12 +563,13 @@ def benchmark_real_cache(
                 font_size=font_size,
                 antialias=renderer.config.antialias,
                 cell_size=renderer.cell_metrics,
-                charset="".join(chr(value) for value in range(32, 127)),
+                charset=preset.charset,
                 color_mode="truecolor",
                 background_color=(0, 0, 0),
                 monochrome_color=renderer.config.monochrome_color,
                 char_aspect_ratio=aspect,
                 width_override=None,
+                render_preset=preset,
             )
         identity = cache.identify(source_path, settings)
         entry = cache.lookup(identity)
@@ -567,7 +578,7 @@ def benchmark_real_cache(
         build = None
         if entry is None:
             calibration_started = time.perf_counter()
-            atlas = renderer.calibrate_glyph_atlas()
+            atlas = renderer.calibrate_glyph_atlas(preset.charset)
             calibration_seconds = time.perf_counter() - calibration_started
             build_started, cpu_started = time.perf_counter(), time.process_time()
 
@@ -580,7 +591,8 @@ def benchmark_real_cache(
                     )
 
             entry, build, cache_hit = build_pre_rendered_video(
-                cache, identity, settings, renderer, atlas, progress=progress
+                cache, identity, settings, renderer, atlas,
+                render_preset=preset, progress=progress,
             )
             total_build_wall = time.perf_counter() - build_started
             build_cpu = time.process_time() - cpu_started
@@ -604,6 +616,9 @@ def benchmark_real_cache(
             "output_dimensions": list(PRE_RENDER_RESOLUTION),
             "ascii_grid": list(grid),
             "font": renderer.font_path,
+            "render_quality": preset.name,
+            "glyph_set": preset.glyph_set,
+            "background_fill": preset.background_fill,
             "frames": frames,
             "cache_hit": cache_hit,
             "persistent_cache": persist_cache,
@@ -654,6 +669,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--frames", type=int, default=90, help="Synthetic codec benchmark frame count")
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument(
+        "--quality", choices=QUALITY_CHOICES, default=None,
+        help=(
+            "Render preset for --source cache generation (default: balanced "
+            "for video)"
+        ),
+    )
+    parser.add_argument(
+        "--glyph-only", action="store_true",
+        help="Disable per-cell background fill for --source cache generation",
+    )
+    parser.add_argument(
         "--source-only", action="store_true",
         help="Skip synthetic codec generation and measure only --source cache work",
     )
@@ -686,7 +712,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.source:
         if args.source_frames is None:
             report["real_source_cache"] = benchmark_real_cache(
-                args.source, args.font_size, persist_cache=args.persist_cache
+                args.source, args.font_size,
+                persist_cache=args.persist_cache,
+                quality=args.quality,
+                glyph_only=args.glyph_only,
             )
         else:
             temporary, excerpt = make_source_excerpt(args.source, args.source_frames)
@@ -696,7 +725,8 @@ def main(argv: list[str] | None = None) -> int:
                     "copied_frames": args.source_frames,
                     "copy_format": "lossless PNG/AVI",
                     "cache_measurement": benchmark_real_cache(
-                        excerpt, args.font_size, persist_cache=False
+                        excerpt, args.font_size, persist_cache=False,
+                        quality=args.quality, glyph_only=args.glyph_only,
                     ),
                 }
             finally:

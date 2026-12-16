@@ -64,6 +64,40 @@ runs the suite with those dummy SDL drivers on Python 3.14. Do not report a
 stale test count—run the command for the current checkout. `pytest` discovers
 `tests/` and adds the repository root to `sys.path` via `pyproject.toml`.
 
+## Render quality presets
+
+Both `preview.py` and `wallpaper.py` accept `--quality {fast,balanced,detailed}`
+and `--glyph-only`. Still images default to `detailed`; videos default to
+`balanced`, which is lighter than detailed but still slower than the old ASCII
+path.
+
+```sh
+.venv/bin/python preview.py samples/img1.jpg --quality detailed
+.venv/bin/python preview.py samples/vid1.mp4 --quality balanced
+.venv/bin/python wallpaper.py samples/img2.jpg --quality fast
+.venv/bin/python wallpaper.py samples/vid1.mp4 --quality detailed --width 80
+```
+
+- `fast`: printable ASCII, no tone/contrast enhancement.
+- `balanced`: extended Unicode (blocks, shades, box drawing, geometric
+  shapes) with automatic levels for wider dynamic range and moderate unsharp
+  masking.
+- `detailed`: ASCII plus extended Unicode and all 256 Braille patterns, with
+  automatic levels and stronger unsharp masking.
+
+By default only the colored glyphs are drawn; cell backgrounds stay empty and
+transparent to the configured background. Flat regions are rendered as blank
+cells. Pass `--background-fill` to opt in to painted per-cell background
+rectangles (a separate cache identity). Extended Unicode glyphs that
+the active font cannot rasterize distinctly are filtered; Braille patterns are
+synthesized from dot geometry and work even when the font lacks Braille glyphs.
+Detailed/Braille matching is slower than ASCII matching,
+especially for video; reduce `--width` or choose a lighter preset for smoother
+playback. Persistent video caches are versioned (v3); caches from earlier
+versions are rebuilt rather than reused. See
+[`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for preset
+details, benchmarks, and limitations.
+
 ## Linux wallpaper mode
 
 Wallpaper mode chooses a font-calibrated grid that fits the active display by
@@ -73,6 +107,8 @@ default. Supply `--width` to override it:
 .venv/bin/python wallpaper.py samples/img2.jpg
 .venv/bin/python wallpaper.py samples/vid1.mp4
 .venv/bin/python wallpaper.py samples/vid1.mp4 --width 80
+.venv/bin/python wallpaper.py samples/img2.jpg --quality detailed
+.venv/bin/python wallpaper.py samples/img2.jpg --background-fill
 ```
 
 See [`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for

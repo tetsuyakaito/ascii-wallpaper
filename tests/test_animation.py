@@ -58,6 +58,24 @@ def test_same_timestamp_and_seed_produce_identical_frames() -> None:
     assert second_engine.generate_frame(1.25) == expected
 
 
+def test_blank_cells_stay_blank_during_animation() -> None:
+    engine = AnimationEngine(
+        [" @", "  "],
+        AnimationConfig(
+            strength=1.0,
+            wave=GlyphWaveConfig(enabled=True, speed=3.0, amplitude=1.0),
+            shimmer=AmbientShimmerConfig(enabled=True, count=4),
+            light_sweep=LightSweepConfig(enabled=True),
+        ),
+        charset="@ ",
+    )
+    for timestamp in (0.0, 0.7, 2.4):
+        frame = engine.generate_frame(timestamp)
+        assert frame.cells[0][0].character == " "
+        assert frame.cells[1][0].character == " "
+        assert frame.cells[1][1].character == " "
+
+
 def test_zero_strength_keeps_all_cells_static() -> None:
     config = AnimationConfig(
         strength=0,
@@ -273,6 +291,140 @@ def test_timestamp_must_be_finite() -> None:
 def test_invalid_configuration_is_rejected(factory) -> None:
     with pytest.raises(ValueError):
         factory()
+
+
+def patterned_background_grid(
+    width: int = 8,
+    height: int = 4,
+    character: str = "c",
+    rgb: tuple[int, int, int] = (100, 100, 100),
+) -> list[list[converter.RenderedCell]]:
+    """Build cells with alternating per-cell backgrounds to catch dropped fills."""
+    backgrounds = ((11, 22, 33), (44, 55, 66))
+    return [
+        [
+            converter.RenderedCell(
+                character, *rgb, backgrounds[(x + y) % 2]
+            )
+            for x in range(width)
+        ]
+        for y in range(height)
+    ]
+
+
+def assert_frame_preserves_backgrounds(frame, base) -> None:
+    for y, row in enumerate(frame.cells):
+        for x, cell in enumerate(row):
+            assert cell.background == base[y][x].background
+
+
+def test_wave_and_light_sweep_preserve_each_cell_background() -> None:
+    base = patterned_background_grid()
+    engine = AnimationEngine(
+        base,
+        AnimationConfig(
+            wave=GlyphWaveConfig(
+                enabled=True, speed=1, wavelength=4, amplitude=1
+            ),
+            light_sweep=LightSweepConfig(
+                enabled=True, speed=2, width=3, intensity=1
+            ),
+        ),
+        charset=CHARSET,
+    )
+
+    changed_cells = 0
+    for timestamp in (0.0, 0.5, 1.0, 1.75):
+        frame = engine.generate_frame(timestamp)
+        assert_frame_preserves_backgrounds(frame, base)
+        changed_cells += sum(
+            frame.cells[y][x] != base[y][x]
+            for y in range(engine.height)
+            for x in range(engine.width)
+        )
+    assert changed_cells > 0
+
+
+def test_shimmer_preserves_each_cell_background() -> None:
+    base = patterned_background_grid(width=20, height=2)
+    engine = AnimationEngine(
+        base,
+        AnimationConfig(
+            shimmer=AmbientShimmerConfig(
+                enabled=True, count=12, amplitude=0.5, frequency=0.5, seed=19
+            )
+        ),
+        charset=CHARSET,
+    )
+
+    start = engine.generate_frame(0)
+    later = engine.generate_frame(0.5)
+    assert_frame_preserves_backgrounds(start, base)
+    assert_frame_preserves_backgrounds(later, base)
+
+    changed_colors = sum(
+        (start.cells[y][x].red, start.cells[y][x].green, start.cells[y][x].blue)
+        != (later.cells[y][x].red, later.cells[y][x].green, later.cells[y][x].blue)
+        for y in range(engine.height)
+        for x in range(engine.width)
+    )
+    assert changed_colors > 0
+
+
+def test_particles_preserve_the_replaced_cell_background() -> None:
+    base = patterned_background_grid(width=12, height=8)
+    engine = AnimationEngine(
+        base,
+        AnimationConfig(
+            particles=ParticleConfig(
+                enabled=True,
+                count=4,
+                speed=5,
+                lifetime=20,
+                seed=18,
+                region=RectRegion(2, 1, 6, 5),
+            )
+        ),
+        charset=CHARSET,
+    )
+
+    for timestamp in (0.0, 1.0, 2.5):
+        frame = engine.generate_frame(timestamp)
+        particle_positions = [
+            (x, y)
+            for y, row in enumerate(frame.cells)
+            for x, cell in enumerate(row)
+            if cell.character == "*"
+        ]
+        assert particle_positions
+        assert_frame_preserves_backgrounds(frame, base)
+        for x, y in particle_positions:
+            assert frame.cells[y][x].background == base[y][x].background
+
+
+def test_combined_effects_preserve_every_cell_background() -> None:
+    base = patterned_background_grid(width=12, height=6, rgb=(80, 90, 100))
+    engine = AnimationEngine(
+        base,
+        AnimationConfig(
+            wave=GlyphWaveConfig(enabled=True, amplitude=1, wavelength=6),
+            shimmer=AmbientShimmerConfig(enabled=True, count=10, seed=9),
+            particles=ParticleConfig(enabled=True, count=3, seed=1),
+            light_sweep=LightSweepConfig(enabled=True, intensity=0.6),
+        ),
+        charset=CHARSET,
+    )
+
+    changed_cells = 0
+    for timestamp in (0.0, 0.8, 5.0):
+        frame = engine.generate_frame(timestamp)
+        assert_frame_preserves_backgrounds(frame, base)
+        changed_cells += sum(
+            frame.cells[y][x] != base[y][x]
+            for y in range(engine.height)
+            for x in range(engine.width)
+        )
+    assert changed_cells > 0
 
 
 def test_invalid_strength_map_and_region_bounds_are_rejected() -> None:

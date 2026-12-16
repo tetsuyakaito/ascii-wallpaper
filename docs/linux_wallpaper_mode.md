@@ -5,8 +5,11 @@ Run the dedicated `wallpaper.py` command from the project root:
 ```sh
 source .venv/bin/activate
 python wallpaper.py samples/img1.jpg
+python wallpaper.py samples/img1.jpg --quality detailed
+python wallpaper.py samples/img1.jpg --glyph-only
 python wallpaper.py samples/vid1.mp4            # loops by default
 python wallpaper.py samples/vid1.mp4 --no-loop   # play once
+python wallpaper.py samples/vid1.mp4 --quality balanced
 python wallpaper.py samples/vid1.mp4 --width 80
 ```
 
@@ -67,18 +70,32 @@ visible. Pass `--width N` to override the automatic column count. The output
 is contain-fitted without cropping or distortion; empty margins show the
 configured background.
 
-Wallpaper video mode colors glyph ink only. Per-cell background reconstruction
-is disabled, so unpainted parts of each character cell show the configured
-desktop background. The existing video preview path keeps its current color
-reconstruction behavior.
+Wallpaper mode uses the same render presets as preview: still images default
+to `detailed`, videos default to `balanced`, and `--quality
+{fast,balanced,detailed}` selects the glyph repertoire and enhancement.
+`fast` uses printable ASCII; `balanced` adds Unicode blocks/shades, box
+drawing, and geometric shapes; `detailed` adds all 256 Braille patterns and
+stronger unsharp masking. Extended Unicode glyphs are filtered to those the
+selected font can actually render; Braille patterns are synthesized from dot
+geometry and work even with fonts that lack Braille coverage.
 
-Video benchmark results for the new automatic glyph-matching path and its
-80-column trade-offs are documented in
+By default only colored glyph ink is painted and the cell background stays
+empty/transparent to the configured desktop background. Flat regions render as
+blank cells. `--background-fill` opts in to painted per-cell background
+rectangles (a separate cache identity), while `--glyph-only` is an explicit
+spelling of the default ink-only behavior. `--background` controls the surface
+color behind, and around, the glyphs.
+
+Video benchmark results for the glyph-matching path and its 80-column
+trade-offs are documented in
 [`wallpaper_1080p_quality.md`](wallpaper_1080p_quality.md). The automatic
-native FHD path preserves timestamps and drops obsolete frames, but the
-measured glyph matching cost prevents real-time 30 FPS playback on the tested
-machine. Use `--width` to choose a smaller grid when playback fluidity is more
-important.
+native FHD path preserves timestamps and drops obsolete frames, but detailed
+matching remains CPU-intensive and the measured historical ASCII-only path did
+not sustain real-time 30 FPS on the tested machine. Braille and per-cell
+background fitting add further cost. Use `--quality balanced` or `--quality
+fast`, `--width` for a smaller grid, or the persistent cache when playback
+fluidity matters more than maximum detail. Existing v2 video caches are
+invalid for the v3 preset-aware identity and are rebuilt on first use.
 
 GTK Layer Shell's platform support and API are documented by the
 [upstream project](https://github.com/wmww/gtk-layer-shell). Niri documents

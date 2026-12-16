@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from collections import deque
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields as dataclass_fields
 from fractions import Fraction
 from functools import lru_cache
 import fcntl
@@ -26,6 +26,7 @@ from typing import Any, Callable, Iterator, Mapping
 
 from PIL import Image
 
+from render_presets import RenderPreset
 from video_source import VideoSource, VideoSourceError
 
 
@@ -36,9 +37,10 @@ from video_source import VideoSource, VideoSourceError
 # Changing the raster resolution requires bumping CACHE_ALGORITHM_VERSION.
 PRE_RENDER_RESOLUTION = (1920, 1080)
 # Bumped whenever matcher / direction / guidance output changes cached pixels.
-# v2: guidance-aware atlas matching and direct-atlas playback path.
-CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v2"
-GLYPH_MATCHER_VERSION = "font-atlas-pixel-and-direction-v2"
+# v3: quality presets, extended Unicode/Braille atlases, detail enhancement,
+# and per-cell background fill. v2 caches must never alias this output.
+CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v3"
+GLYPH_MATCHER_VERSION = "font-atlas-pixel-and-direction-v3"
 # RGB H.264 at CRF 0 is lossless. It preserves rendered pixels while using
 # inter-frame compression, which is smaller and faster than PNG-in-AVI.
 VIDEO_ENCODER = "libx264rgb"
@@ -422,8 +424,15 @@ def make_render_settings(
     width_override: int | None,
     ai_guidance_enabled: bool = False,
     ai_model: str | None = None,
+    render_preset: RenderPreset | None = None,
 ) -> dict[str, Any]:
-    """Build the complete, stable set of options that affect cached pixels."""
+    """Build the complete, stable set of options that affect cached pixels.
+
+    ``charset`` is preserved exactly as supplied by the caller; the preset
+    metadata records the quality profile's own charset and background-fill
+    decision so quality variants (including ``--glyph-only``) get distinct
+    cache identities.
+    """
     font_file = Path(font_path).resolve()
     try:
         import cv2
@@ -459,6 +468,9 @@ def make_render_settings(
             "fit": "centered-contain",
             "crop": False,
         },
+        "render": (
+            render_preset.as_metadata() if render_preset is not None else None
+        ),
         "direction": {"enabled": True, "algorithm": "structure-tensor-v1"},
         "temporal_stability": {
             "enabled": True,
@@ -486,6 +498,30 @@ def make_render_settings(
             "audio": False,
         },
     }
+
+
+def _render_preset_from_settings(
+    settings: Mapping[str, Any],
+) -> RenderPreset | None:
+    """Reconstruct the render preset recorded in a cache identity, if valid."""
+    metadata = settings.get("render")
+    if not isinstance(metadata, Mapping):
+        return None
+    field_names = tuple(field.name for field in dataclass_fields(RenderPreset))
+    if any(name not in metadata for name in field_names):
+        return None
+    try:
+        preset = RenderPreset(**{name: metadata[name] for name in field_names})
+    except (TypeError, ValueError):
+        return None
+    if (
+        not isinstance(preset.name, str)
+        or not isinstance(preset.charset, str)
+        or not preset.charset
+        or not isinstance(preset.background_fill, bool)
+    ):
+        return None
+    return preset
 
 
 def _atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
@@ -921,6 +957,7 @@ def build_pre_rendered_video(
     settings: Mapping[str, Any],
     renderer: Any,
     glyph_atlas: Any,
+    render_preset: RenderPreset | None = None,
     *,
     guidance_worker: Any | None = None,
     force: bool = False,
@@ -944,6 +981,24 @@ def build_pre_rendered_video(
     background = tuple(settings["color"]["background"])
     color_mode = str(settings["color"]["mode"])
     monochrome = tuple(settings["color"]["monochrome_foreground"])
+    active_render_preset = (
+        render_preset
+        if render_preset is not None
+        else _render_preset_from_settings(settings)
+    )
+    if glyph_atlas is not None:
+        requested_chars = settings.get("glyphs", {}).get("charset")
+        if isinstance(requested_chars, str) and (
+            not set(glyph_atlas.charset) <= set(requested_chars)
+        ):
+            raise VideoCacheError(
+                "The calibrated glyph atlas contains characters outside the cache identity."
+            )
+        expected_cell_size = settings.get("font", {}).get("cell_size")
+        if expected_cell_size is not None and tuple(glyph_atlas.cell_size) != tuple(expected_cell_size):
+            raise VideoCacheError(
+                "The calibrated glyph atlas cell size does not match the cache identity."
+            )
     video_path, metadata_path = cache.paths(identity)
 
     # A valid cache hit should not require the encoder or create a directory.
@@ -1033,6 +1088,7 @@ def build_pre_rendered_video(
                     color_mode=color_mode,
                     monochrome_color=monochrome,
                     quantize_rgb=rgb_to_xterm256,
+                    render_preset=active_render_preset,
                 )
                 active_guidance_worker = (
                     guidance_worker if analyzer.flow_backend is not None else None

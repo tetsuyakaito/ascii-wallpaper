@@ -15,6 +15,7 @@ from typing import Callable, Mapping, Sequence
 from PIL import Image, ImageFilter
 
 import converter
+from render_presets import RenderPreset
 from scene_guidance import GuidanceGrid, SceneGuidance, guidance_to_grid, warp_guidance_grid
 
 
@@ -261,6 +262,7 @@ class VideoFrameAnalyzer:
         quantize_rgb: Callable[[tuple[int, int, int]], tuple[int, int, int]] | None = None,
         flow_backend=None,
         convert_frame: Callable[..., list[list[converter.RenderedCell]]] = converter.convert_image_to_cells,
+        render_preset: RenderPreset | None = None,
     ) -> None:
         self.output_width = output_width
         self.char_aspect_ratio = char_aspect_ratio
@@ -284,6 +286,10 @@ class VideoFrameAnalyzer:
         self.color_mode = color_mode
         self.monochrome_color = monochrome_color
         self.quantize_rgb = quantize_rgb
+        self.render_preset = render_preset
+        self.background_fill = (
+            render_preset.background_fill if render_preset is not None else None
+        )
         self.flow_backend = flow_backend if flow_backend is not None else (
             _load_flow_backend() if temporal_stability else None
         )
@@ -493,12 +499,24 @@ class VideoFrameAnalyzer:
         # fitting. Keep the brightness grid for its existing tie preference,
         # but skip a duplicate directional choice/color pass below.
         direct_atlas_match = self.glyph_atlas is not None and not self.glyph_profiles
-        cells = self.convert_frame(
-            image,
-            output_width=self.output_width,
-            char_aspect_ratio=self.char_aspect_ratio,
-            glyph_coverage=self.glyph_coverage,
-        )
+        if self.glyph_atlas is not None:
+            # Seed the first-pass cells from the same calibrated palette the
+            # matcher uses, so preferred-glyph tie-breaks cannot bias output
+            # back toward ASCII in extended/Braille modes.
+            cells = self.convert_frame(
+                image,
+                output_width=self.output_width,
+                char_aspect_ratio=self.char_aspect_ratio,
+                charset=self.glyph_atlas.charset,
+                glyph_coverage=self.glyph_atlas.coverage,
+            )
+        else:
+            cells = self.convert_frame(
+                image,
+                output_width=self.output_width,
+                char_aspect_ratio=self.char_aspect_ratio,
+                glyph_coverage=self.glyph_coverage,
+            )
         self.conversion_ms = (time.perf_counter() - conversion_started) * 1000
         self.glyph_matching_ms = 0.0
         self.color_reconstruction_ms = 0.0
@@ -553,6 +571,16 @@ class VideoFrameAnalyzer:
             preferred = [[cell.character for cell in row] for row in output]
             started = time.perf_counter()
             matching_timing: dict[str, float] = {}
+            # Preserve the historical matcher call for callers that do not
+            # opt into a quality preset; only new preset-aware callers need
+            # the enhancement/background-fill keywords.
+            preset_options = (
+                {
+                    "preset": self.render_preset,
+                    "background_fill": self.background_fill,
+                }
+                if self.render_preset is not None else {}
+            )
             output, self.glyph_matching_ms = match_image_cells(
                 image,
                 output,
@@ -565,6 +593,7 @@ class VideoFrameAnalyzer:
                 preferred_characters=preferred,
                 prior_characters=warped,
                 guidance_grid=guidance,
+                **preset_options,
                 timing=matching_timing,
             )
             matching_total_ms = max(

@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any, Callable, Mapping
 
 import converter
+from render_presets import RenderPreset
 from video_source import VideoFrame, VideoSource, VideoSourceError
 from video_analysis import GlyphProfile, VideoFrameAnalyzer
 from ai_guidance import LatestGuidanceWorker, scene_signature, signature_difference
@@ -82,6 +83,7 @@ class VideoPlayback:
         color_mode: str = "truecolor",
         monochrome_color: tuple[int, int, int] = (230, 230, 230),
         quantize_rgb=None,
+        render_preset: RenderPreset | None = None,
     ) -> None:
         if not isinstance(output_width, int) or isinstance(output_width, bool) or output_width < 1:
             raise ValueError("Output width must be a positive integer.")
@@ -99,6 +101,7 @@ class VideoPlayback:
         self._clock = clock
         self._sleeper = sleeper
         self._convert_frame = convert_frame
+        self.render_preset = render_preset
         if glyph_atlas is not None:
             # The calibrated glyph atlas owns final glyph selection and color
             # fitting. Directional profiles would force the legacy per-cell
@@ -127,6 +130,7 @@ class VideoPlayback:
             monochrome_color=monochrome_color,
             quantize_rgb=quantize_rgb,
             convert_frame=convert_frame,
+            render_preset=render_preset,
         )
         self.guidance_worker = guidance_worker
         self.ai_guidance_enabled = bool(

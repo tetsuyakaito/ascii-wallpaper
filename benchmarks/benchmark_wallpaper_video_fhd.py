@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import converter
+from render_presets import QUALITY_CHOICES, resolve_quality
 from renderer import PygameRenderer, RendererConfig, rgb_to_xterm256
 from video_playback import VideoPlayback
 from video_source import VideoSource
@@ -36,6 +37,8 @@ def _run_mode(
     frames: int,
     font_size: int,
     font_path: Path | None,
+    quality: str | None,
+    glyph_only: bool,
 ) -> dict[str, object]:
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -49,13 +52,18 @@ def _run_mode(
     renderer._screen = renderer._pygame.Surface(RESOLUTION)
     cell_metrics = renderer.cell_metrics
     aspect = converter.calculate_character_aspect_ratio(*cell_metrics)
-    atlas = renderer.calibrate_glyph_atlas() if mode == "automatic-fhd-atlas" else None
+    use_atlas = mode == "automatic-fhd-atlas"
+    preset = resolve_quality(quality, is_video=True, glyph_only=glyph_only)
+    # The legacy and enhanced 80-column modes stay on their historical
+    # converter/renderer path; presets describe the atlas matcher.
+    active_preset = preset if use_atlas else None
+    atlas = renderer.calibrate_glyph_atlas(preset.charset) if use_atlas else None
     profiles = renderer.calibrate_video_glyph_profiles() if mode != "legacy-80" else {}
     with VideoSource(video) as metadata_source:
         source_size = (metadata_source.metadata.width, metadata_source.metadata.height)
         width = (
             calculate_wallpaper_grid(source_size, RESOLUTION, cell_metrics)[0]
-            if mode == "automatic-fhd-atlas" else 80
+            if use_atlas else 80
         )
     coverage = atlas.coverage if atlas is not None else renderer.calibrate_glyph_coverage(
         converter.DEFAULT_CHARSET
@@ -75,6 +83,7 @@ def _run_mode(
                 directional_rendering=mode != "legacy-80",
                 color_reconstruction=mode != "legacy-80",
                 glyph_atlas=atlas,
+                render_preset=active_preset,
                 background_color=(0, 0, 0),
                 color_mode="truecolor",
                 quantize_rgb=rgb_to_xterm256,
@@ -96,6 +105,7 @@ def _run_mode(
                 directional_rendering=mode != "legacy-80",
                 color_reconstruction=mode != "legacy-80",
                 glyph_atlas=atlas,
+                render_preset=active_preset,
                 background_color=(0, 0, 0),
                 color_mode="truecolor",
                 quantize_rgb=rgb_to_xterm256,
@@ -136,6 +146,11 @@ def _run_mode(
         "cpu_percent_of_one_core": 100 * cpu_seconds / max(wall_seconds, 1e-9),
         "peak_rss_mib": rss_bytes / (1024 * 1024),
         "numpy_available": _numpy_available(),
+        "render_preset": None if active_preset is None else active_preset.name,
+        "glyph_set": None if active_preset is None else active_preset.glyph_set,
+        "background_fill": (
+            None if active_preset is None else active_preset.background_fill
+        ),
         "gpu_metrics": "not sampled; use nvidia-smi concurrently if needed",
     }
 
@@ -154,6 +169,17 @@ def main() -> int:
     parser.add_argument("--frames", type=int, default=30)
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
+    parser.add_argument(
+        "--quality", choices=QUALITY_CHOICES, default=None,
+        help=(
+            "Render preset for the automatic atlas mode (default: balanced "
+            "for video); legacy/enhanced 80-column modes are unchanged"
+        ),
+    )
+    parser.add_argument(
+        "--glyph-only", action="store_true",
+        help="Disable per-cell background fill in the automatic atlas mode",
+    )
     parser.add_argument("--json", type=Path)
     parser.add_argument("--csv", type=Path)
     parser.add_argument("--_internal-mode", choices=(
@@ -166,7 +192,10 @@ def main() -> int:
         parser.error(f"video not found: {args.video}")
 
     if args._internal_mode:
-        result = _run_mode(args.video, args._internal_mode, args.frames, args.font_size, args.font_path)
+        result = _run_mode(
+            args.video, args._internal_mode, args.frames, args.font_size,
+            args.font_path, args.quality, args.glyph_only,
+        )
         print(json.dumps(result))
         return 0
 
@@ -179,6 +208,10 @@ def main() -> int:
         ]
         if args.font_path is not None:
             command.extend(("--font-path", str(args.font_path)))
+        if args.quality is not None:
+            command.extend(("--quality", args.quality))
+        if args.glyph_only:
+            command.append("--glyph-only")
         completed = subprocess.run(command, check=True, text=True, capture_output=True)
         for warning in completed.stderr.splitlines():
             print(warning, file=sys.stderr)
@@ -187,9 +220,14 @@ def main() -> int:
     print("ASCII WALLPAPER VIDEO BENCHMARK — 1920×1080")
     print(f"Video: {args.video}; frames requested per mode: {args.frames}")
     for result in results:
+        preset_note = (
+            f" | preset: {result['render_preset']} ({result['glyph_set']}), "
+            f"background fill: {result['background_fill']}"
+            if result["render_preset"] is not None else ""
+        )
         print(
             f"\nMode: {result['mode']} | grid: "
-            f"{result['ascii_width']}×{result['ascii_height']}"
+            f"{result['ascii_width']}×{result['ascii_height']}{preset_note}"
         )
         for key, label in (
             ("actual_fps", "Actual FPS"), ("dropped_frames", "Dropped frames"),

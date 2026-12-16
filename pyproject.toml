@@ -38,6 +38,7 @@ py-modules = [
     "demo_animation",
     "glyph_matching",
     "preview",
+    "render_presets",
     "renderer",
     "scene_guidance",
     "video_analysis",

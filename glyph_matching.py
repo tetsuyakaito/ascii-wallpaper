@@ -7,15 +7,21 @@ explicitly supplied.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from functools import lru_cache
 import math
 import time
 from typing import Any, Callable, Sequence
 
-from PIL import Image
+from PIL import Image, ImageFilter
 
 import converter
+from render_presets import (
+    RenderPreset,
+    braille_alpha_mask,
+    enhance_image,
+    is_braille_character,
+)
 from scene_guidance import GuidanceGrid
 
 
@@ -23,10 +29,14 @@ PRINTABLE_ASCII = "".join(chr(codepoint) for codepoint in range(32, 127))
 _LUMA_WEIGHTS = (0.299, 0.587, 0.114)
 # Bumped whenever matcher output changes so pre-rendered caches cannot reuse
 # pixels produced by an older scoring model.
-MATCHER_ALGORITHM_VERSION = "font-atlas-pixel-and-direction-v2"
+MATCHER_ALGORITHM_VERSION = "font-atlas-pixel-and-direction-v3"
 _DETAIL_GUIDANCE_WEIGHT = 0.03
 _FAMILY_GUIDANCE_WEIGHT = 0.05
 _GUIDANCE_FAMILIES = ("directional", "texture", "edge", "simple", "tonal")
+# 3x3 median over the cell-mean grid for the robust per-cell background
+# estimate. Median (rather than a wide blur) borrows the dominant surrounding
+# sky/body color without pulling neighbouring cells into flat regions.
+_BACKGROUND_MEDIAN_SIZE = 3
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,8 +86,10 @@ def calibrate_glyph_atlas(
     """Rasterize supported candidates and keep distinct useful ink masks.
 
     Raster surfaces are centered exactly as the wallpaper renderer centers
-    each glyph. Unsupported characters and exact duplicate masks are omitted;
-    a blank space remains a valid candidate.
+    each glyph. Braille patterns are synthesized from Unicode dot geometry
+    rather than the font, so a font that lacks Braille coverage still yields
+    up to 256 distinct dot masks. Unsupported characters and exact duplicate
+    masks are omitted; a blank space remains a valid candidate.
     """
     if not isinstance(charset, str) or not charset:
         raise ValueError("Glyph atlas charset must be a nonempty string.")
@@ -93,47 +105,62 @@ def calibrate_glyph_atlas(
     cell_width, cell_height = cell_size
     entries: list[GlyphAtlasEntry] = []
     seen_masks: set[bytes] = set()
+    charset_order = {character: index for index, character in enumerate(charset)}
     metrics = getattr(font, "metrics", None)
     for character in charset:
-        if callable(metrics):
-            try:
-                character_metrics = metrics(character)
-            except (TypeError, ValueError):
-                continue
-            if character_metrics is None or not character_metrics or any(
-                item is None for item in character_metrics
-            ):
-                continue
-
-        surface = font.render(character, antialias, (255, 255, 255))
-        original_width, original_height = surface.get_size()
-        if original_width < 1 or original_height < 1:
-            if character != " ":
-                continue
-            rendered_size = (1, 1)
-            glyph_alpha = b"\x00"
+        if is_braille_character(character):
+            # Braille is synthesized from Unicode dot geometry: many terminal
+            # fonts expose the codepoints but rasterize one missing-glyph mask
+            # for all 256 patterns, which would collapse detail to a single
+            # duplicate candidate.
+            rendered_size = (cell_width, cell_height)
+            glyph_alpha = braille_alpha_mask(character, cell_width, cell_height)
         else:
-            scale = min(1.0, cell_width / original_width, cell_height / original_height)
-            if scale < 0.999 and smoothscale is not None:
-                target_size = (
-                    max(1, round(original_width * scale)),
-                    max(1, round(original_height * scale)),
-                )
-                surface = smoothscale(surface, target_size)
-            glyph_width, glyph_height = surface.get_size()
-            rendered_size = (glyph_width, glyph_height)
-            canvas = bytearray(cell_width * cell_height)
-            offset_x = (cell_width - glyph_width) // 2
-            offset_y = (cell_height - glyph_height) // 2
-            for gy in range(glyph_height):
-                y = gy + offset_y
-                if not 0 <= y < cell_height:
+            if callable(metrics):
+                try:
+                    character_metrics = metrics(character)
+                except (TypeError, ValueError):
                     continue
-                for gx in range(glyph_width):
-                    x = gx + offset_x
-                    if 0 <= x < cell_width:
-                        canvas[y * cell_width + x] = surface.get_at((gx, gy)).a
-            glyph_alpha = bytes(canvas)
+                if character_metrics is None or not character_metrics or any(
+                    item is None for item in character_metrics
+                ):
+                    continue
+
+            try:
+                surface = font.render(character, antialias, (255, 255, 255))
+            except Exception:
+                # Some backends raise for glyphs the selected font cannot map.
+                if character == " ":
+                    raise
+                continue
+            original_width, original_height = surface.get_size()
+            if original_width < 1 or original_height < 1:
+                if character != " ":
+                    continue
+                rendered_size = (1, 1)
+                glyph_alpha = bytes(cell_width * cell_height)
+            else:
+                scale = min(1.0, cell_width / original_width, cell_height / original_height)
+                if scale < 0.999 and smoothscale is not None:
+                    target_size = (
+                        max(1, round(original_width * scale)),
+                        max(1, round(original_height * scale)),
+                    )
+                    surface = smoothscale(surface, target_size)
+                glyph_width, glyph_height = surface.get_size()
+                rendered_size = (glyph_width, glyph_height)
+                canvas = bytearray(cell_width * cell_height)
+                offset_x = (cell_width - glyph_width) // 2
+                offset_y = (cell_height - glyph_height) // 2
+                for gy in range(glyph_height):
+                    y = gy + offset_y
+                    if not 0 <= y < cell_height:
+                        continue
+                    for gx in range(glyph_width):
+                        x = gx + offset_x
+                        if 0 <= x < cell_width:
+                            canvas[y * cell_width + x] = surface.get_at((gx, gy)).a
+                glyph_alpha = bytes(canvas)
 
         if character != " " and not any(glyph_alpha):
             continue
@@ -166,7 +193,7 @@ def calibrate_glyph_atlas(
         raise ValueError("The selected font has no usable printable ASCII glyphs and space.")
     # Brightness-driven effects such as the existing image wave expect this
     # palette to move monotonically from dense ink to light ink.
-    entries.sort(key=lambda entry: (-entry.coverage, charset.index(entry.character)))
+    entries.sort(key=lambda entry: (-entry.coverage, charset_order[entry.character]))
     return GlyphAtlas(tuple(entries), cell_size, str(font_path), font_size, antialias)
 
 
@@ -214,6 +241,34 @@ def _family_penalty(
     return 0.0
 
 
+def _estimate_background_grid(
+    target: Image.Image,
+    width: int,
+    height: int,
+    median_size: int = _BACKGROUND_MEDIAN_SIZE,
+) -> Image.Image:
+    """Estimate one user-visible background RGB per output cell.
+
+    Box-downsampling first keeps each background a real image color (no
+    synthetic midtones). A median over the cell means then approximates the
+    dominant surrounding sky/body for cells crossed by silhouette or hair
+    edges, so the glyph foreground can encode the local shape instead of
+    averaging both sides into the cell background. The window is preset
+    controlled: a wider window keeps small bright/dark features (hair spikes,
+    rocks) as foreground glyphs instead of absorbing them into their own
+    background, while a flat region still resolves to its exact own color.
+    """
+    if (
+        not isinstance(median_size, int)
+        or isinstance(median_size, bool)
+        or median_size < 1
+        or median_size % 2 == 0
+    ):
+        raise ValueError("Background median size must be a positive odd integer.")
+    cell_means = target.resize((width, height), Image.Resampling.BOX)
+    return cell_means.filter(ImageFilter.MedianFilter(median_size))
+
+
 def match_image_cells(
     image: Image.Image,
     cells: Sequence[Sequence[converter.RenderedCell]],
@@ -230,6 +285,8 @@ def match_image_cells(
     diversity_tolerance: float = 0.0005,
     temporal_tolerance: float = 0.003,
     timing: dict[str, float] | None = None,
+    preset: RenderPreset | None = None,
+    background_fill: bool | None = None,
 ) -> tuple[list[list[converter.RenderedCell]], float]:
     """Match each source cell against actual glyph masks and solve its ink RGB.
 
@@ -239,8 +296,15 @@ def match_image_cells(
     normalized RGB error, local direction, and edge texture. Pixel error is
     dominant. Near-ties may use a deterministic neighbour tie-break;
     flow-selected prior glyphs survive only while their score stays close to
-    the current best. Cell backgrounds remain unset so blank areas stay
-    transparent.
+    the current best.
+
+    ``preset`` opts into tone/local-contrast enhancement and per-cell
+    background fill. Filled cells carry a real source-derived background RGB,
+    so flat bright regions can select a blank glyph instead of the densest
+    available glyph. With fill disabled the legacy fixed background is kept
+    and a luminance-aware coverage penalty prevents every dark cell from
+    collapsing onto the densest glyph. Omitting both keywords preserves the
+    legacy transparent-background behavior.
     """
     if not isinstance(image, Image.Image):
         raise ValueError("Glyph matching expects a Pillow image.")
@@ -256,6 +320,10 @@ def match_image_cells(
         raise ValueError("Glyph atlas cell dimensions must be positive.")
     if color_mode not in ("monochrome", "truecolor", "256color"):
         raise ValueError("Color mode must be monochrome, truecolor, or 256color.")
+    if preset is not None and not isinstance(preset, RenderPreset):
+        raise ValueError("Render preset must be a RenderPreset or None.")
+    if background_fill is not None and not isinstance(background_fill, bool):
+        raise ValueError("Background fill must be a boolean or None.")
     for name, color in (("Background", background_color), ("Monochrome", monochrome_color)):
         if not isinstance(color, tuple) or len(color) != 3 or any(
             not isinstance(channel, int) or isinstance(channel, bool)
@@ -286,7 +354,59 @@ def match_image_cells(
     target = image.convert("RGB").resize(
         (width * cell_width, height * cell_height), Image.Resampling.LANCZOS
     )
+    if preset is not None:
+        target = enhance_image(target, preset)
+
+    # Explicit keyword overrides win; otherwise the preset decides. Monochrome
+    # rendering draws one fixed foreground and ignores cell backgrounds, so it
+    # keeps the legacy fixed background path.
+    legacy = preset is None and background_fill is None
+    paint_background = False
+    assist_background = False
+    if legacy:
+        coverage_tiebreak = 0.0
+        density_penalty = 0.0
+        detail_weight = 1.0
+    elif preset is not None:
+        # The preset always uses an estimated local background to decide
+        # between a clean blank cell and a detail glyph. It is painted only if
+        # requested; the project default is colored ink on an empty background.
+        paint_background = (
+            preset.background_fill if background_fill is None else background_fill
+        )
+        assist_background = True
+        coverage_tiebreak = preset.coverage_tiebreak
+        density_penalty = 0.0
+        detail_weight = preset.detail_weight
+    else:
+        paint_background = bool(background_fill)
+        assist_background = paint_background
+        coverage_tiebreak = 0.0005 if assist_background else 0.0
+        density_penalty = 0.0 if assist_background else 0.02
+        detail_weight = 1.0
+    if color_mode == "monochrome":
+        paint_background = False
+        assist_background = False
+        coverage_tiebreak = 0.0
+        if not legacy:
+            density_penalty = preset.density_penalty if preset is not None else 0.02
+
+    background_median = (
+        preset.background_median if preset is not None else _BACKGROUND_MEDIAN_SIZE
+    )
     started = time.perf_counter()
+    background_image = (
+        _estimate_background_grid(target, width, height, background_median)
+        if assist_background else None
+    )
+    matcher_options = dict(
+        fill_background=assist_background,
+        paint_background=paint_background,
+        background_image=background_image,
+        coverage_tiebreak=coverage_tiebreak,
+        density_penalty=density_penalty,
+        detail_weight=detail_weight,
+    )
     try:
         import numpy as np
     except ImportError:
@@ -294,6 +414,7 @@ def match_image_cells(
             target, cells, atlas, background_color, color_mode, monochrome_color,
             quantize_rgb, directions, preferred_characters, prior_characters,
             diversity_tolerance, temporal_tolerance, guidance_grid,
+            **matcher_options,
         )
     else:
         numpy_timing: dict[str, float] = {}
@@ -302,6 +423,7 @@ def match_image_cells(
             monochrome_color, quantize_rgb, directions,
             preferred_characters, prior_characters,
             diversity_tolerance, temporal_tolerance, numpy_timing, guidance_grid,
+            **matcher_options,
         )
         if timing is not None:
             timing["color_reconstruction_ms"] = numpy_timing.get(
@@ -330,6 +452,13 @@ def _match_with_numpy(
     temporal_tolerance: float,
     timing: dict[str, float],
     guidance_grid: GuidanceGrid | None = None,
+    *,
+    fill_background: bool = False,
+    paint_background: bool = True,
+    background_image: Image.Image | None = None,
+    coverage_tiebreak: float = 0.0,
+    density_penalty: float = 0.0,
+    detail_weight: float = 1.0,
 ) -> list[list[converter.RenderedCell]]:
     width, height = len(cells[0]), len(cells)
     cell_width, cell_height = atlas.cell_size
@@ -342,13 +471,17 @@ def _match_with_numpy(
     full_pixel_count = cell_width * cell_height
     entries = atlas.entries
     (
-        masks_full, masks, denominators, full_denominators,
+        masks_full, _masks, masks_transposed, denominators, full_denominators,
         glyph_angles, glyph_coherence, glyph_texture, glyph_coverage,
     ) = _cached_numpy_atlas_arrays(atlas, metric_width, metric_height)
     glyph_count = len(entries)
     background_array = np.asarray(background, dtype=np.float32)
-    low_adjustment = -background_array
-    high_adjustment = 255.0 - background_array
+    if fill_background:
+        if background_image is None:
+            raise ValueError("Background fill requires an estimated background grid.")
+        background_grid = np.asarray(background_image, dtype=np.float32)
+    else:
+        background_grid = None
     output: list[list[converter.RenderedCell]] = []
     score_scale = max(1.0, pixel_count * 3.0 * 255.0 * 255.0)
     entry_indices = {entry.character: index for index, entry in enumerate(entries)}
@@ -386,16 +519,26 @@ def _match_with_numpy(
         full_patches = full_strip.reshape(
             cell_height, width, cell_width, 3
         ).transpose(1, 0, 2, 3).reshape(width, full_pixel_count, 3)
-        difference = patches - background_array
-        dot = np.einsum("npc,gp->ngc", difference, masks, optimize=True)
-        squared_difference = np.einsum("npc,npc->n", difference, difference, optimize=True)
+        if background_grid is not None:
+            row_background = background_grid[y]
+        else:
+            row_background = np.broadcast_to(background_array, (width, 3))
+        difference = patches - row_background[:, None, :]
+        # One BLAS GEMM for all candidates: stack the three colour channels
+        # along rows so the 350+ glyph atlas stays cache-efficient.
+        dot = (
+            difference.transpose(0, 2, 1).reshape(width * 3, pixel_count)
+            @ masks_transposed
+        ).reshape(width, 3, glyph_count).transpose(0, 2, 1)
+        squared_difference = (difference * difference).sum(axis=(1, 2))
 
         if color_mode == "monochrome":
-            mono_adjustment = np.asarray(monochrome, dtype=np.float32) - background_array
+            mono_adjustment = np.asarray(monochrome, dtype=np.float32)[None, :] - row_background
             scores = (
                 squared_difference[:, None]
-                - 2.0 * np.einsum("ngc,c->ng", dot, mono_adjustment)
-                + denominators[None, :] * float(mono_adjustment @ mono_adjustment)
+                - 2.0 * np.einsum("ngc,nc->ng", dot, mono_adjustment)
+                + denominators[None, :]
+                * np.einsum("nc,nc->n", mono_adjustment, mono_adjustment)[:, None]
             )
         else:
             fitted = np.divide(
@@ -404,7 +547,9 @@ def _match_with_numpy(
                 out=np.zeros_like(dot),
                 where=denominators[None, :, None] > 1e-8,
             )
-            fitted = np.clip(fitted, low_adjustment, high_adjustment)
+            fitted = np.clip(
+                fitted, -row_background[:, None, :], 255.0 - row_background[:, None, :]
+            )
             scores = (
                 squared_difference[:, None]
                 - 2.0 * np.einsum("ngc,ngc->ng", dot, fitted)
@@ -412,6 +557,7 @@ def _match_with_numpy(
             )
 
         luma = patches @ np.asarray(_LUMA_WEIGHTS, dtype=np.float32)
+        cell_luma = np.mean(luma, axis=1) / 255.0
         luma = luma.reshape(width, metric_height, metric_width)
         gx = np.zeros_like(luma)
         gy = np.zeros_like(luma)
@@ -439,6 +585,20 @@ def _match_with_numpy(
         # Keep pixel reconstruction dominant, while using local orientation
         # and texture to resolve candidates with similar pixel error.
         scores /= score_scale
+        if coverage_tiebreak > 0.0:
+            # Filled backgrounds already reproduce flat cells exactly; this
+            # tiny cost resolves those ties toward the sparsest (blank) glyph.
+            scores += coverage_tiebreak * glyph_coverage[None, :]
+        if density_penalty > 0.0:
+            # Glyph-only mode: ink is painted on the configured background.
+            # Keep the chosen coverage near the cell's luminance so bright
+            # cells use dense blocks/Braille and dark cells use sparse glyphs;
+            # without this constraint the free foreground fit prefers noisy
+            # dense shapes (vertical block stripes) in flat regions.
+            target_coverage = np.clip(cell_luma, 0.0, 1.0)
+            scores += density_penalty * np.abs(
+                glyph_coverage[None, :] - target_coverage[:, None]
+            )
         scores += 0.025 * coherence[:, None] * glyph_coherence[None, :] * angle_error
         scores += 0.012 * np.abs(target_texture[:, None] - glyph_texture[None, :])
         if directions is not None:
@@ -471,7 +631,7 @@ def _match_with_numpy(
                 0.5 + 0.5 * np.clip(importance_values, 0.0, 1.0)
             )
             scores += (
-                (_DETAIL_GUIDANCE_WEIGHT * weights)[:, None]
+                (_DETAIL_GUIDANCE_WEIGHT * detail_weight * weights)[:, None]
                 * guidance_detail_penalties[None, :]
             )
             family_penalty_rows = np.zeros((width, glyph_count), dtype=np.float32)
@@ -482,7 +642,7 @@ def _match_with_numpy(
             for family, indices in by_family.items():
                 family_penalty_rows[indices] = guidance_family_penalties[family]
             scores += (
-                (_FAMILY_GUIDANCE_WEIGHT * weights)[:, None]
+                (_FAMILY_GUIDANCE_WEIGHT * detail_weight * weights)[:, None]
                 * family_penalty_rows
             )
 
@@ -493,6 +653,14 @@ def _match_with_numpy(
             best_index = int(np.argmin(row_scores))
             best_score = float(row_scores[best_index])
             selected_index = best_index
+
+            # A flat filled cell reconstructs exactly with the blank glyph.
+            # Never let prior/preferred/diversity tie-breaks turn that clean
+            # background into checkerboard ink (animation would expose it).
+            if entries[best_index].character == " ":
+                selected_indices.append(selected_index)
+                previous_character = " "
+                continue
 
             prior = priors[y][x] if priors is not None else None
             preferred_character = preferred[y][x] if preferred is not None else None
@@ -524,7 +692,7 @@ def _match_with_numpy(
             color_started = time.perf_counter()
             selected = selected_indices
             selected_masks = masks_full[selected]
-            full_difference = full_patches - background_array
+            full_difference = full_patches - row_background[:, None, :]
             full_dot = (
                 full_difference * selected_masks[:, :, None]
             ).sum(axis=1)
@@ -536,7 +704,7 @@ def _match_with_numpy(
                 where=fitted_denominators[:, None] > 1e-8,
             )
             fitted_colors = np.rint(
-                np.clip(background_array[None, :] + fitted_adjustments, 0.0, 255.0)
+                np.clip(row_background + fitted_adjustments, 0.0, 255.0)
             ).astype(np.uint8)
             color_reconstruction_seconds += time.perf_counter() - color_started
 
@@ -552,10 +720,13 @@ def _match_with_numpy(
                     if color_mode == "256color" and quantize_rgb is not None
                     else fitted_color
                 )
-            row_output.append(replace(
-                cells[y][x], character=entry.character,
-                red=foreground[0], green=foreground[1], blue=foreground[2],
-                background=None,
+            cell_background = (
+                tuple(int(channel) for channel in row_background[x])
+                if paint_background else None
+            )
+            row_output.append(converter.RenderedCell(
+                entry.character, foreground[0], foreground[1], foreground[2],
+                cell_background,
             ))
         output.append(row_output)
     timing["color_reconstruction_ms"] = color_reconstruction_seconds * 1000
@@ -581,6 +752,7 @@ def _cached_numpy_atlas_arrays(atlas: GlyphAtlas, width: int, height: int):
         ).reshape(-1) / 255.0
         for entry in atlas.entries
     ], dtype=np.float32)
+    masks_transposed = np.ascontiguousarray(masks.T)
     denominators = (masks * masks).sum(axis=1)
     full_denominators = (masks_full * masks_full).sum(axis=1)
     glyph_angles = np.asarray([entry.orientation for entry in atlas.entries], dtype=np.float32)
@@ -588,12 +760,12 @@ def _cached_numpy_atlas_arrays(atlas: GlyphAtlas, width: int, height: int):
     glyph_texture = np.asarray([entry.texture for entry in atlas.entries], dtype=np.float32)
     glyph_coverage = np.asarray([entry.coverage for entry in atlas.entries], dtype=np.float32)
     for array in (
-        masks_full, masks, denominators, full_denominators,
+        masks_full, masks, masks_transposed, denominators, full_denominators,
         glyph_angles, glyph_coherence, glyph_texture, glyph_coverage,
     ):
         array.setflags(write=False)
     return (
-        masks_full, masks, denominators, full_denominators,
+        masks_full, masks, masks_transposed, denominators, full_denominators,
         glyph_angles, glyph_coherence, glyph_texture, glyph_coverage,
     )
 
@@ -612,11 +784,21 @@ def _match_without_numpy(
     diversity_tolerance: float,
     temporal_tolerance: float,
     guidance_grid: GuidanceGrid | None = None,
+    *,
+    fill_background: bool = False,
+    paint_background: bool = True,
+    background_image: Image.Image | None = None,
+    coverage_tiebreak: float = 0.0,
+    density_penalty: float = 0.0,
+    detail_weight: float = 1.0,
 ) -> list[list[converter.RenderedCell]]:
     """Dependency-free correctness fallback; NumPy is recommended for 1080p."""
     width, height = len(cells[0]), len(cells)
     cell_width, cell_height = atlas.cell_size
+    if fill_background and background_image is None:
+        raise ValueError("Background fill requires an estimated background grid.")
     output: list[list[converter.RenderedCell]] = []
+    patch_denominator = max(1, cell_width * cell_height * 3 * 255 * 255)
     for y in range(height):
         row: list[converter.RenderedCell] = []
         for x in range(width):
@@ -624,7 +806,19 @@ def _match_without_numpy(
                 x * cell_width, y * cell_height,
                 (x + 1) * cell_width, (y + 1) * cell_height,
             )).get_flattened_data())
-            patch_texture = _patch_texture(patch, cell_width, cell_height)
+            lumas = [
+                (pixel[0] * _LUMA_WEIGHTS[0] + pixel[1] * _LUMA_WEIGHTS[1]
+                 + pixel[2] * _LUMA_WEIGHTS[2]) / 255.0
+                for pixel in patch
+            ]
+            _angle, _coherence, patch_texture = _measure_mask(
+                lumas, cell_width, cell_height
+            )
+            cell_luma = sum(lumas) / len(lumas)
+            cell_background = (
+                tuple(int(channel) for channel in background_image.getpixel((x, y)))
+                if fill_background else background
+            )
             guidance_weight = 0.0
             guidance_family = "auto"
             if guidance_grid is not None:
@@ -641,23 +835,48 @@ def _match_without_numpy(
                     alpha = alpha_byte / 255.0
                     denominator += alpha * alpha
                     for channel in range(3):
-                        delta = pixel[channel] - background[channel]
+                        delta = pixel[channel] - cell_background[channel]
                         dot[channel] += alpha * delta
                         squared += delta * delta
                 if color_mode == "monochrome":
-                    adjustment = [monochrome[c] - background[c] for c in range(3)]
-                    error = squared - 2 * sum(dot[c] * adjustment[c] for c in range(3)) + denominator * sum(v * v for v in adjustment)
+                    adjustment = [
+                        monochrome[c] - cell_background[c] for c in range(3)
+                    ]
+                    error = (
+                        squared
+                        - 2 * sum(dot[c] * adjustment[c] for c in range(3))
+                        + denominator * sum(v * v for v in adjustment)
+                    )
                     foreground = monochrome
                 else:
                     if denominator > 1e-8:
-                        adjustment = [max(-background[c], min(255 - background[c], dot[c] / denominator)) for c in range(3)]
+                        adjustment = [
+                            max(-cell_background[c],
+                                min(255 - cell_background[c], dot[c] / denominator))
+                            for c in range(3)
+                        ]
                     else:
                         adjustment = [0.0, 0.0, 0.0]
-                    error = squared - 2 * sum(dot[c] * adjustment[c] for c in range(3)) + denominator * sum(v * v for v in adjustment)
-                    foreground = tuple(max(0, min(255, round(background[c] + adjustment[c]))) for c in range(3))
+                    error = (
+                        squared
+                        - 2 * sum(dot[c] * adjustment[c] for c in range(3))
+                        + denominator * sum(v * v for v in adjustment)
+                    )
+                    foreground = tuple(
+                        max(0, min(255, round(cell_background[c] + adjustment[c])))
+                        for c in range(3)
+                    )
                     if color_mode == "256color" and quantize_rgb is not None:
                         foreground = quantize_rgb(foreground)
-                score = error / max(1, len(patch) * 3 * 255 * 255)
+                score = error / patch_denominator
+                if coverage_tiebreak > 0.0:
+                    score += coverage_tiebreak * entry.coverage
+                if density_penalty > 0.0:
+                    score += (
+                        density_penalty
+                        * (1.0 - max(0.0, min(1.0, cell_luma)))
+                        * entry.coverage
+                    )
                 if directions is not None:
                     local = directions[y][x]
                     angle_error = 0.5 * (
@@ -666,7 +885,7 @@ def _match_without_numpy(
                     score += 0.018 * local.coherence * entry.coherence * angle_error
                 score += 0.012 * abs(entry.texture - patch_texture)
                 if guidance_weight > 0.0:
-                    score += guidance_weight * (
+                    score += guidance_weight * detail_weight * (
                         _DETAIL_GUIDANCE_WEIGHT * _detail_penalty(
                             entry.coverage, entry.coherence, entry.texture
                         )
@@ -679,26 +898,27 @@ def _match_without_numpy(
             scored.sort(key=lambda item: item[0])
             best_score = scored[0][0]
             selected = scored[0]
-            choices = (
-                (priors[y][x] if priors is not None else None),
-                (preferred[y][x] if preferred is not None else None),
-            )
-            for character in choices:
-                candidate = next((item for item in scored if item[1].character == character), None)
-                if candidate is not None and candidate[0] <= best_score + temporal_tolerance:
-                    selected = candidate
-                    break
-            neighbors = {row[x - 1].character if x else None,
-                         output[y - 1][x].character if y else None}
-            if selected[1].character in neighbors:
-                selected = next((item for item in scored
-                                 if item[1].character not in neighbors
-                                 and item[0] <= best_score + diversity_tolerance), selected)
+            # Preserve clean blank cells in filled flat regions.
+            if selected[1].character != " ":
+                choices = (
+                    (priors[y][x] if priors is not None else None),
+                    (preferred[y][x] if preferred is not None else None),
+                )
+                for character in choices:
+                    candidate = next((item for item in scored if item[1].character == character), None)
+                    if candidate is not None and candidate[0] <= best_score + temporal_tolerance:
+                        selected = candidate
+                        break
+                neighbors = {row[x - 1].character if x else None,
+                             output[y - 1][x].character if y else None}
+                if selected[1].character in neighbors:
+                    selected = next((item for item in scored
+                                     if item[1].character not in neighbors
+                                     and item[0] <= best_score + diversity_tolerance), selected)
             _, entry, foreground = selected
-            row.append(replace(
-                cells[y][x], character=entry.character,
-                red=foreground[0], green=foreground[1], blue=foreground[2],
-                background=None,
+            row.append(converter.RenderedCell(
+                entry.character, foreground[0], foreground[1], foreground[2],
+                cell_background if paint_background else None,
             ))
         output.append(row)
     return output

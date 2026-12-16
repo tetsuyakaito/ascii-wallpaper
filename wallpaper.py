@@ -11,6 +11,7 @@ keyboard focus, so Escape remains available to the foreground application.
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import math
 import os
 from pathlib import Path
@@ -21,8 +22,8 @@ import converter
 from ai_guidance import DEFAULT_GEMINI_MODEL, GuidedImageFrameSource, make_guidance_worker
 from animation import AnimationEngine
 from cli_utils import VIDEO_SUFFIXES, parse_rgb as preview_rgb
-from glyph_matching import PRINTABLE_ASCII
 from preview import build_animation_engine
+from render_presets import QUALITY_CHOICES, RenderPreset, resolve_quality
 from renderer import RealtimePreview, RendererConfig, rgb_to_xterm256
 from wallpaper_display import WallpaperDisplayError, WallpaperRenderer
 from wallpaper_quality import calculate_wallpaper_grid
@@ -47,6 +48,28 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument("--fps", type=int, choices=(30, 60), default=60)
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
+    parser.add_argument(
+        "--quality",
+        choices=QUALITY_CHOICES,
+        default=None,
+        help=(
+            "Render quality preset: fast (ASCII), balanced (extended Unicode), "
+            "or detailed (Braille). Defaults to detailed for images and "
+            "balanced for video."
+        ),
+    )
+    parser.add_argument(
+        "--glyph-only",
+        action="store_true",
+        help=(
+            "Keep glyph ink only on an empty background (this is the default)."
+        ),
+    )
+    parser.add_argument(
+        "--background-fill",
+        action="store_true",
+        help="Opt in to painting fitted per-cell background rectangles.",
+    )
     parser.add_argument(
         "--color-mode", choices=("monochrome", "truecolor", "256color"),
         default="truecolor",
@@ -86,14 +109,18 @@ def make_parser() -> argparse.ArgumentParser:
 def _coverage_for_charset(glyph_atlas, charset: str) -> dict[str, float] | None:
     """Return atlas coverage only when it covers every required charset glyph.
 
-    A font atlas omits unsupported or duplicate glyphs. Passing its partial
-    coverage map to a converter/analyzer that expects ``charset`` would raise
-    "Glyph coverage is missing character ...", so fall back to the existing
-    uncalibrated brightness ordering when any required glyph is absent.
+    Calibrated atlases for the extended and Braille presets can omit
+    unsupported or duplicate glyphs. Passing a partial coverage map to a
+    converter/analyzer that expects ``charset`` would raise "Glyph coverage is
+    missing character ...", so fall back to the existing uncalibrated
+    brightness ordering when any required glyph is absent. The legacy default
+    palette remains available whenever the larger preset atlas includes it.
     """
-    coverage = glyph_atlas.coverage
-    if charset and all(character in coverage for character in charset):
-        return coverage
+    coverage = getattr(glyph_atlas, "coverage", None)
+    if not charset or not isinstance(coverage, Mapping):
+        return None
+    if all(character in coverage for character in charset):
+        return dict(coverage)
     return None
 
 
@@ -117,6 +144,13 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
 
+    preset = resolve_quality(
+        args.quality,
+        is_video=is_video,
+        glyph_only=args.glyph_only,
+        background_fill=args.background_fill,
+    )
+
     renderer = None
     guidance_worker = None
     previous_handlers = {}
@@ -132,6 +166,12 @@ def main(argv: list[str] | None = None) -> int:
             )
         )
         print(f"Wallpaper backend: {renderer.backend}. Stop with Ctrl+C.", flush=True)
+        print(
+            f"Render quality: {preset.name} "
+            f"(glyph set: {preset.glyph_set}; "
+            f"background fill: {'on' if preset.background_fill else 'off'}).",
+            flush=True,
+        )
 
         def request_stop(_signum, _frame) -> None:
             nonlocal stop_requested
@@ -155,7 +195,9 @@ def main(argv: list[str] | None = None) -> int:
                 cache_build_active = active
 
             try:
-                stats = _run_cached_video(args, renderer, set_cache_build_active)
+                stats = _run_cached_video(
+                    args, renderer, set_cache_build_active, preset
+                )
             except VideoEncoderUnavailableError as error:
                 print(
                     f"{error} Falling back to live video playback.",
@@ -169,16 +211,17 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 return 130 if stop_requested else 0
 
-        glyph_atlas = renderer.calibrate_glyph_atlas()
-        # One atlas can omit unsupported/duplicate glyphs. The image path uses
-        # the atlas's own charset; live/guided video conversion expects the
-        # converter palette, so only pass coverage when every glyph is present.
+        glyph_atlas = renderer.calibrate_glyph_atlas(preset.charset)
+        # One atlas can omit unsupported/duplicate glyphs. Extended and Braille
+        # atlases normally contain the legacy default palette; the helper still
+        # returns None whenever any glyph required by a caller is absent.
         image_glyph_coverage = _coverage_for_charset(glyph_atlas, glyph_atlas.charset)
         video_glyph_coverage = _coverage_for_charset(
             glyph_atlas, converter.DEFAULT_CHARSET
         )
         print(
-            f"Font-calibrated ASCII atlas: {len(glyph_atlas.entries)} glyphs; "
+            f"Font-calibrated {preset.glyph_set} atlas: "
+            f"{len(glyph_atlas.entries)} glyphs; "
             f"cell {glyph_atlas.cell_size[0]}×{glyph_atlas.cell_size[1]} px.",
             flush=True,
         )
@@ -215,6 +258,7 @@ def main(argv: list[str] | None = None) -> int:
                     glyph_profiles=None,
                     guidance_worker=guidance_worker,
                     glyph_atlas=glyph_atlas,
+                    render_preset=preset,
                     background_color=args.background,
                     color_mode=args.color_mode,
                     monochrome_color=renderer.config.monochrome_color,
@@ -236,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
                 glyph_coverage=image_glyph_coverage,
                 charset=glyph_atlas.charset,
                 glyph_atlas=glyph_atlas,
+                render_preset=preset,
                 source_image=source_image,
                 background_color=args.background,
                 color_mode=args.color_mode,
@@ -285,11 +330,20 @@ def _run_cached_video(
     args: argparse.Namespace,
     renderer: WallpaperRenderer,
     set_cache_build_active=lambda _active: None,
+    preset: RenderPreset | None = None,
 ):
     """Resolve, build if needed, and play the raster-video cache."""
     from cached_video_playback import CachedVideoPlayback
     from video_source import VideoSource
 
+    if preset is None:
+        # Direct callers and older namespaces still get the video default.
+        preset = resolve_quality(
+            getattr(args, "quality", None),
+            is_video=True,
+            glyph_only=bool(getattr(args, "glyph_only", False)),
+            background_fill=bool(getattr(args, "background_fill", False)),
+        )
     cache = PreRenderedVideoCache()
     char_aspect = converter.calculate_character_aspect_ratio(*renderer.cell_metrics)
     with VideoSource(args.source) as source:
@@ -325,7 +379,7 @@ def _run_cached_video(
         font_size=renderer.config.font_size,
         antialias=renderer.config.antialias,
         cell_size=renderer.cell_metrics,
-        charset=PRINTABLE_ASCII,
+        charset=preset.charset,
         color_mode=args.color_mode,
         background_color=args.background,
         monochrome_color=renderer.config.monochrome_color,
@@ -333,6 +387,7 @@ def _run_cached_video(
         width_override=args.width,
         ai_guidance_enabled=_cache_ai_enabled(args),
         ai_model=_cache_ai_model(args),
+        render_preset=preset,
     )
     identity = cache.identify(args.source, settings)
     entry = None if args.rebuild_cache else cache.lookup(identity)
@@ -376,10 +431,12 @@ def _run_cached_video(
         )
         set_cache_build_active(True)
         try:
-            atlas = renderer.calibrate_glyph_atlas()
+            atlas = renderer.calibrate_glyph_atlas(preset.charset)
             print(
-                f"Calibrated {len(atlas.entries)} glyphs with "
-                f"{renderer.font_path} ({renderer.config.font_size}px).",
+                f"Calibrated {len(atlas.entries)} {preset.glyph_set} glyphs with "
+                f"{renderer.font_path} ({renderer.config.font_size}px); "
+                f"background fill: "
+                f"{'on' if preset.background_fill else 'off'}.",
                 flush=True,
             )
             guidance_worker = make_guidance_worker(
@@ -409,6 +466,7 @@ def _run_cached_video(
                 settings,
                 renderer,
                 atlas,
+                render_preset=preset,
                 guidance_worker=guidance_worker,
                 force=args.rebuild_cache,
                 progress=progress,

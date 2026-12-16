@@ -53,6 +53,34 @@ def test_wallpaper_width_defaults_to_automatic_but_keeps_manual_override() -> No
     assert parser.parse_args(["samples/img2.jpg", "--width", "80"]).width == 80
 
 
+def test_wallpaper_cli_exposes_quality_presets_and_glyph_only() -> None:
+    parser = make_parser()
+    defaults = parser.parse_args(["samples/img2.jpg"])
+    assert defaults.quality is None
+    assert defaults.glyph_only is False
+
+    args = parser.parse_args(
+        ["samples/img2.jpg", "--quality", "fast", "--glyph-only"]
+    )
+    assert args.quality == "fast"
+    assert args.glyph_only is True
+    assert parser.parse_args(
+        ["samples/img2.jpg", "--quality", "detailed"]
+    ).quality == "detailed"
+    with pytest.raises(SystemExit):
+        parser.parse_args(["samples/img2.jpg", "--quality", "ultra"])
+
+
+def test_quality_defaults_and_glyph_only_match_render_preset_contract() -> None:
+    from render_presets import resolve_quality
+
+    assert resolve_quality(None, is_video=False).name == "detailed"
+    assert resolve_quality(None, is_video=True).name == "balanced"
+    glyph_only = resolve_quality(None, is_video=False, glyph_only=True)
+    assert glyph_only.background_fill is False
+    assert glyph_only.charset == resolve_quality(None, is_video=False).charset
+
+
 def test_wallpaper_stop_request_exits_the_renderer_event_loop() -> None:
     renderer = object.__new__(WallpaperRenderer)
     renderer._running = True
@@ -140,9 +168,15 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
         def calibrate_glyph_atlas(self):
             raise AssertionError("a cache hit must skip glyph/font calibration")
 
+    captured_settings = {}
+
+    def fake_settings(**kwargs):
+        captured_settings.update(kwargs)
+        return {"ai_guidance": False}
+
     monkeypatch.setattr(video_source, "VideoSource", Source)
     monkeypatch.setattr(wallpaper, "PreRenderedVideoCache", Cache)
-    monkeypatch.setattr(wallpaper, "make_render_settings", lambda **_kwargs: {"ai_guidance": False})
+    monkeypatch.setattr(wallpaper, "make_render_settings", fake_settings)
     monkeypatch.setattr(wallpaper, "calculate_wallpaper_grid", lambda *_args, **_kwargs: (190, 56))
     monkeypatch.setattr(
         wallpaper, "build_pre_rendered_video",
@@ -154,6 +188,167 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
     result = wallpaper._run_cached_video(args, Renderer())
 
     assert result.frames_rendered == 1
+    from render_presets import resolve_quality
+
+    video_preset = resolve_quality(None, is_video=True)
+    assert captured_settings["render_preset"] == video_preset
+    assert captured_settings["charset"] == video_preset.charset
+
+
+def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
+    monkeypatch, capsys
+) -> None:
+    import cached_video_playback
+    import video_source
+    import wallpaper
+    from render_presets import resolve_quality
+
+    metadata = SimpleNamespace(
+        width=736, height=414, frame_rate=30.0, duration=13.1,
+        start_time=0.0, codec="h264",
+    )
+
+    class Source:
+        def __init__(self, path):
+            self.path = Path(path)
+            self.metadata = metadata
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    class Cache:
+        instances = []
+
+        def __init__(self):
+            self.identities = []
+            Cache.instances.append(self)
+
+        def identify(self, source, settings):
+            self.identities.append(settings)
+            return SimpleNamespace(
+                key="identity", source_directory=Path("unused-cache")
+            )
+
+        def lookup(self, _identity):
+            return None
+
+        def find_legacy_lossless_entry(self, _identity):
+            return None
+
+    class Renderer:
+        cell_metrics = (8, 16)
+        font_path = "/test/font.ttf"
+        config = SimpleNamespace(
+            font_size=16, antialias=True, monochrome_color=(230, 230, 230)
+        )
+
+        def __init__(self):
+            self.calibrated_charsets = []
+
+        def calibrate_glyph_atlas(self, charset=None):
+            self.calibrated_charsets.append(charset)
+            return SimpleNamespace(entries=[object()], charset=charset)
+
+    entry = SimpleNamespace(video_path=Path("cached.mkv"), metadata={})
+    stats = SimpleNamespace(
+        frames=3, elapsed_seconds=1.0, output_bytes=1024,
+        conversion_seconds=0.1, direction_seconds=0.1,
+        glyph_matching_seconds=0.1, color_reconstruction_seconds=0.1,
+        rasterization_seconds=0.1, encoding_seconds=0.1,
+        validation_seconds=0.1,
+    )
+    captured = {}
+
+    class FakePlayback:
+        def __init__(self, source, renderer, **kwargs):
+            captured["playback_kwargs"] = kwargs
+
+        def run(self):
+            return SimpleNamespace(frames_rendered=3, actual_fps=30.0, dropped_frames=0)
+
+    def fake_settings(**kwargs):
+        captured["settings_kwargs"] = kwargs
+        return {
+            "ai_guidance": False,
+            "render": kwargs["render_preset"].as_metadata(),
+            "glyphs": {"charset": kwargs["charset"]},
+        }
+
+    def fake_build(*args, **kwargs):
+        captured["build_args"] = args
+        captured["build_kwargs"] = kwargs
+        return entry, stats, False
+
+    monkeypatch.setattr(video_source, "VideoSource", Source)
+    monkeypatch.setattr(wallpaper, "PreRenderedVideoCache", Cache)
+    monkeypatch.setattr(wallpaper, "make_render_settings", fake_settings)
+    monkeypatch.setattr(wallpaper, "calculate_wallpaper_grid", lambda *_a, **_k: (190, 56))
+    monkeypatch.setattr(wallpaper, "build_pre_rendered_video", fake_build)
+    monkeypatch.setattr(cached_video_playback, "CachedVideoPlayback", FakePlayback)
+    monkeypatch.setattr(wallpaper, "make_guidance_worker", lambda **_kwargs: None)
+
+    args = make_parser().parse_args(
+        ["samples/vid1.mp4", "--quality", "detailed", "--glyph-only"]
+    )
+    preset = resolve_quality("detailed", is_video=True, glyph_only=True)
+    renderer = Renderer()
+
+    result = wallpaper._run_cached_video(args, renderer, preset=preset)
+
+    assert result.frames_rendered == 3
+    assert renderer.calibrated_charsets == [preset.charset]
+    assert captured["settings_kwargs"]["charset"] == preset.charset
+    assert captured["settings_kwargs"]["render_preset"] == preset
+    assert captured["settings_kwargs"]["render_preset"].background_fill is False
+    assert captured["build_kwargs"]["render_preset"] == preset
+    assert captured["build_args"][4].charset == preset.charset
+    assert Cache.instances[0].identities[0]["render"]["background_fill"] is False
+    assert "Calibrated 1 braille glyphs" in capsys.readouterr().out
+
+
+def test_video_cache_identity_includes_quality_and_glyph_only(tmp_path) -> None:
+    from render_presets import resolve_quality
+    from video_cache import PreRenderedVideoCache, make_render_settings
+
+    font_path = tmp_path / "font.ttf"
+    font_path.write_bytes(b"test-font")
+    source_path = tmp_path / "source.mp4"
+    source_path.write_bytes(b"test-video")
+    common = {
+        "source_size": (320, 180),
+        "grid_size": (40, 20),
+        "output_resolution": (1920, 1080),
+        "font_path": font_path,
+        "font_size": 16,
+        "antialias": True,
+        "cell_size": (8, 16),
+        "color_mode": "truecolor",
+        "background_color": (0, 0, 0),
+        "monochrome_color": (230, 230, 230),
+        "char_aspect_ratio": 0.5,
+        "width_override": None,
+    }
+    detailed = resolve_quality("detailed", is_video=True)
+    filled = resolve_quality("detailed", is_video=True, background_fill=True)
+    detailed_settings = make_render_settings(
+        **common, charset=detailed.charset, render_preset=detailed
+    )
+    filled_settings = make_render_settings(
+        **common, charset=filled.charset, render_preset=filled
+    )
+
+    assert detailed_settings["render"]["name"] == "detailed"
+    assert detailed_settings["render"]["background_fill"] is False
+    assert filled_settings["render"]["background_fill"] is True
+    assert detailed_settings != filled_settings
+
+    cache = PreRenderedVideoCache(root=tmp_path / "cache")
+    detailed_identity = cache.identify(source_path, detailed_settings)
+    filled_identity = cache.identify(source_path, filled_settings)
+    assert detailed_identity.key != filled_identity.key
 
 
 def test_wallpaper_contain_scaling_preserves_full_source_frame() -> None:
@@ -263,6 +458,62 @@ def test_render_frame_uses_public_render_frame_rgb_capture_api() -> None:
     data, _colorspace, _alpha, _bits, width, height, stride = renderer._pixbuf
     assert (width, height, stride) == (4, 2, 12)
     assert data == b"\x01\x02\x03" * 8
+
+
+def test_render_frame_preserves_background_cells_with_larger_font_metrics() -> None:
+    from converter import RenderedCell
+
+    class Renderer:
+        cell_metrics = (16, 38)
+        window_size = (1920, 1080)
+
+        def __init__(self):
+            self.resized = []
+            self.captured = []
+
+        def resize_window(self, size):
+            self.resized.append(size)
+            self.window_size = size
+
+        def render_frame_rgb(self, frame, performance=None):
+            self.captured.append((frame, performance))
+            return b"\x0a\x14\x1e" * 18, 6, 3
+
+    renderer = object.__new__(WallpaperRenderer)
+    renderer._closed = False
+    renderer._window_size = (1920, 1080)
+    _attach_gtk_stubs(renderer)
+    fake = Renderer()
+    renderer._renderer = fake
+    cell = RenderedCell("█", 200, 100, 50, background=(10, 20, 30))
+    frame = SimpleNamespace(cells=[[cell, cell]])
+    performance = object()
+
+    renderer.render_frame(frame, performance)
+
+    assert fake.resized == [(32, 38)]
+    assert fake.captured == [(frame, performance)]
+    assert fake.captured[0][0].cells[0][0].background == (10, 20, 30)
+    data, _colorspace, _alpha, _bits, width, height, stride = renderer._pixbuf
+    assert (width, height, stride) == (6, 3, 18)
+    assert data == b"\x0a\x14\x1e" * 18
+
+
+def test_calibrate_glyph_atlas_forwards_extended_charset() -> None:
+    from render_presets import GLYPHSETS
+
+    atlas = object()
+
+    class Renderer:
+        def calibrate_glyph_atlas(self, charset=None):
+            self.charset = charset
+            return atlas
+
+    renderer = object.__new__(WallpaperRenderer)
+    renderer._renderer = Renderer()
+
+    assert renderer.calibrate_glyph_atlas(GLYPHSETS["braille"]) is atlas
+    assert renderer._renderer.charset == GLYPHSETS["braille"]
 
 
 def test_set_rgb_pixels_rejects_mismatched_payload_dimensions() -> None:
@@ -440,9 +691,11 @@ class _FakeLiveRenderer:
 
     def __init__(self, atlas):
         self.atlas = atlas
+        self.calibrated_charset = None
         self.closed = False
 
-    def calibrate_glyph_atlas(self):
+    def calibrate_glyph_atlas(self, charset=None):
+        self.calibrated_charset = charset
         return self.atlas
 
     def calibrate_video_glyph_profiles(self):
@@ -502,6 +755,199 @@ def _patch_live_wallpaper(monkeypatch, atlas):
     monkeypatch.setattr(wallpaper, "WallpaperRenderer", lambda *_args, **_kwargs: rendered)
     monkeypatch.setattr(wallpaper, "make_guidance_worker", lambda **_kwargs: None)
     return created, rendered
+
+
+class _FakeStaticRenderer:
+    backend = "x11"
+    window_size = (800, 600)
+    cell_metrics = (8, 16)
+    font_path = "/test/font.ttf"
+    config = SimpleNamespace(
+        font_size=16,
+        antialias=True,
+        monochrome_color=(230, 230, 230),
+    )
+
+    def __init__(self, atlas):
+        self.atlas = atlas
+        self.calibrated_charsets = []
+        self.frames = []
+        self._running = True
+        self.closed = False
+
+    def calibrate_glyph_atlas(self, charset=None):
+        self.calibrated_charsets.append(charset)
+        return self.atlas
+
+    def process_events(self):
+        running = self._running
+        self._running = False
+        return running
+
+    def consume_control_commands(self):
+        return []
+
+    def render_frame(self, frame, performance=None):
+        self.frames.append((frame, performance))
+
+    def request_stop(self):
+        self._running = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_static_wallpaper_uses_preset_atlas_and_realtime_preview_presents_background(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    from PIL import Image
+
+    import converter
+    import wallpaper
+    from render_presets import resolve_quality
+
+    image_path = tmp_path / "still.png"
+    Image.new("RGB", (32, 16), (10, 20, 30)).save(image_path)
+    atlas = _atlas_stub(" #", {" ": 0.0, "#": 0.5})
+    rendered = _FakeStaticRenderer(atlas)
+    background_cell = converter.RenderedCell(
+        "#", 200, 100, 50, background=(10, 20, 30)
+    )
+    captured = {}
+
+    class Engine:
+        width = 1
+        height = 1
+
+        def generate_frame(self, timestamp):
+            captured["timestamp"] = timestamp
+            return SimpleNamespace(cells=((background_cell,),))
+
+    def build_engine(*args, **kwargs):
+        captured["build_args"] = args
+        captured["build_kwargs"] = kwargs
+        return Engine()
+
+    monkeypatch.setattr(wallpaper, "WallpaperRenderer", lambda *_args, **_kwargs: rendered)
+    monkeypatch.setattr(wallpaper, "build_animation_engine", build_engine)
+    monkeypatch.setattr(wallpaper, "make_guidance_worker", lambda **_kwargs: None)
+
+    assert wallpaper_main(
+        [str(image_path), "--quality", "detailed", "--no-ai-guidance"]
+    ) == 0
+
+    preset = resolve_quality("detailed", is_video=False)
+    assert rendered.calibrated_charsets == [preset.charset]
+    assert captured["build_kwargs"]["render_preset"] == preset
+    assert captured["build_kwargs"]["charset"] == atlas.charset
+    assert captured["build_kwargs"]["glyph_coverage"] == {" ": 0.0, "#": 0.5}
+    assert captured["build_kwargs"]["glyph_atlas"] is atlas
+    # The matcher-owned cell background survives into the frame the wallpaper
+    # renderer receives from RealtimePreview.
+    assert rendered.frames[0][0].cells[0][0].background == (10, 20, 30)
+    assert rendered.closed is True
+    output = capsys.readouterr().out
+    assert "Render quality: detailed (glyph set: braille; background fill: off)." in output
+    assert "Font-calibrated braille atlas: 2 glyphs" in output
+
+
+def test_static_wallpaper_glyph_only_disables_background_fill(
+    monkeypatch, tmp_path, capsys
+) -> None:
+    from PIL import Image
+
+    import wallpaper
+    from render_presets import resolve_quality
+
+    image_path = tmp_path / "still.png"
+    Image.new("RGB", (32, 16), (10, 20, 30)).save(image_path)
+    atlas = _atlas_stub(" #", {" ": 0.0, "#": 0.5})
+    rendered = _FakeStaticRenderer(atlas)
+    captured = {}
+
+    class Engine:
+        width = 1
+        height = 1
+
+        def generate_frame(self, _timestamp):
+            from converter import RenderedCell
+
+            return SimpleNamespace(cells=((RenderedCell("#", 1, 2, 3),),))
+
+    def build_engine(*_args, **kwargs):
+        captured.update(kwargs)
+        return Engine()
+
+    monkeypatch.setattr(wallpaper, "WallpaperRenderer", lambda *_args, **_kwargs: rendered)
+    monkeypatch.setattr(wallpaper, "build_animation_engine", build_engine)
+    monkeypatch.setattr(wallpaper, "make_guidance_worker", lambda **_kwargs: None)
+
+    assert wallpaper_main(
+        [str(image_path), "--quality", "fast", "--glyph-only", "--no-ai-guidance"]
+    ) == 0
+
+    preset = resolve_quality("fast", is_video=False, glyph_only=True)
+    assert captured["render_preset"] == preset
+    assert preset.background_fill is False
+    assert "background fill: off" in capsys.readouterr().out
+
+
+def test_coverage_helper_supports_extended_and_braille_atlas_default_palette() -> None:
+    import converter
+    import wallpaper
+    from render_presets import GLYPHSETS
+
+    for glyph_set in ("extended", "braille"):
+        charset = GLYPHSETS[glyph_set]
+        coverage = {
+            character: index / max(1, len(charset) - 1)
+            for index, character in enumerate(charset)
+        }
+        atlas = _atlas_stub(charset, coverage)
+        assert (
+            wallpaper._coverage_for_charset(atlas, converter.DEFAULT_CHARSET)
+            == coverage
+        )
+
+    incomplete = {
+        character: 0.5
+        for character in GLYPHSETS["extended"]
+        if character != " "
+    }
+    incomplete_atlas = _atlas_stub(GLYPHSETS["extended"], incomplete)
+    assert (
+        wallpaper._coverage_for_charset(
+            incomplete_atlas, converter.DEFAULT_CHARSET
+        )
+        is None
+    )
+
+
+def test_live_video_passes_quality_preset_and_calibrates_its_charset(monkeypatch) -> None:
+    import converter
+    from render_presets import resolve_quality
+
+    coverage = {character: 0.5 for character in converter.DEFAULT_CHARSET}
+    atlas = _atlas_stub(" #", coverage)
+    created, rendered = _patch_live_wallpaper(monkeypatch, atlas)
+    preset = resolve_quality("fast", is_video=True, glyph_only=True)
+
+    assert wallpaper_main(
+        [
+            "samples/vid1.mp4", "--live", "--quality", "fast", "--glyph-only",
+            "--no-ai-guidance",
+        ]
+    ) == 0
+
+    assert rendered.calibrated_charset == preset.charset
+    kwargs = created["kwargs"]
+    assert kwargs["render_preset"] == preset
+    assert preset.background_fill is False
+    assert kwargs["glyph_atlas"] is atlas
+    assert kwargs["glyph_profiles"] is None
+    assert kwargs["background_color"] == (0, 0, 0)
+    assert kwargs["color_mode"] == "truecolor"
+    assert kwargs["quantize_rgb"].__name__ == "rgb_to_xterm256"
 
 
 def test_live_video_passes_no_coverage_when_atlas_omits_default_charset(monkeypatch) -> None:
