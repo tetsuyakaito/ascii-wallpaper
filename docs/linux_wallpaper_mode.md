@@ -5,14 +5,18 @@ Run the dedicated `wallpaper.py` command from the project root:
 ```sh
 source .venv/bin/activate
 python wallpaper.py samples/img1.jpg
-python wallpaper.py samples/vid1.mp4 --loop
-python wallpaper.py samples/vid1.mp4 --width 80 --loop
+python wallpaper.py samples/vid1.mp4            # loops by default
+python wallpaper.py samples/vid1.mp4 --no-loop   # play once
+python wallpaper.py samples/vid1.mp4 --width 80
 ```
 
 Stop the foreground process with **Ctrl+C** in the launching terminal. The
 wallpaper surface is input-transparent and does not take keyboard focus, so it
 does not consume Escape or normal application input. Existing preview usage
-through `preview.py` is unchanged.
+through `preview.py` is unchanged; preview video looping remains opt-in with
+`--loop`. Wallpaper video also supports the persistent cache flags
+`--rebuild-cache`, `--live`, and `--clear-cache` and `--no-ai-guidance`; see
+[`persistent_video_cache.md`](persistent_video_cache.md).
 
 ## Display backends
 

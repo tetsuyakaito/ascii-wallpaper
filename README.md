@@ -44,6 +44,26 @@ system python (which then reports `Pygame is required …`):
 After activation, `python preview.py samples/vid1.mp4 --width 80
 --color-mode truecolor` works as shown in the docs under `docs/`.
 
+## Development, packaging, and tests
+
+Optional project metadata for flat-module installs lives in `pyproject.toml`
+(no package layout moves; existing `python preview.py …` and
+`python wallpaper.py …` invocations keep working). Core runtime dependencies
+remain `requirements.txt`; `requirements-dev.txt` adds only `pytest`, and
+`requirements-optical-flow.txt` / the `flow` extra remain optional. The
+`pyproject.toml` optional `dev` extra mirrors `requirements-dev.txt`.
+
+```sh
+.venv/bin/python -m pip install -r requirements-dev.txt
+.venv/bin/python -m pytest -q
+```
+
+Run tests from the repository root. In a headless environment (or for older
+checkouts), set `SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy`; the CI workflow
+runs the suite with those dummy SDL drivers on Python 3.14. Do not report a
+stale test count—run the command for the current checkout. `pytest` discovers
+`tests/` and adds the repository root to `sys.path` via `pyproject.toml`.
+
 ## Linux wallpaper mode
 
 Wallpaper mode chooses a font-calibrated grid that fits the active display by
@@ -59,8 +79,11 @@ See [`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for
 the glyph matching pipeline, visual comparisons, and Full HD video benchmark.
 
 Video wallpaper loops by default; pass `--no-loop` to play once. Video mode
-pre-renders a lossless Full HD raster cache on first use and reuses it on later
-launches. Use `--rebuild-cache` to regenerate, `--live` to use the existing
-live converter, or `--clear-cache` to remove that video's cached variants. See
+pre-renders a lossless Full HD RGB H.264 cache on first use and reuses it on
+later launches. Use `--rebuild-cache` to regenerate, `--live` to use the
+existing live converter, or `--clear-cache` to remove that video's cached
+variants. Optional Gemini guidance follows the `GEMINI_API_KEY` opt-in;
+`--no-ai-guidance` disables it. Preview video looping remains opt-in with
+`--loop`. See
 [`docs/persistent_video_cache.md`](docs/persistent_video_cache.md) for codec
 measurements, timing, cache location, and limitations.

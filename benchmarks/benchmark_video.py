@@ -273,8 +273,10 @@ def main() -> int:
         f"| VRAM: {result['gpu_memory_used_mib']} / {result['gpu_memory_total_mib']} MiB"
     )
     if args.json:
+        args.json.parent.mkdir(parents=True, exist_ok=True)
         args.json.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
     if args.csv:
+        args.csv.parent.mkdir(parents=True, exist_ok=True)
         with args.csv.open("w", newline="", encoding="utf-8") as handle:
             writer = csv.DictWriter(handle, fieldnames=result.keys())
             writer.writeheader()

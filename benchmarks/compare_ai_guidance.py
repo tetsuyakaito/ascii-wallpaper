@@ -22,12 +22,18 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 import converter
 from ai_guidance import GeminiGuidanceProvider
+from cli_utils import VIDEO_SUFFIXES
 from renderer import PygameRenderer, RendererConfig
 from scene_guidance import SceneGuidance, parse_guidance
 from video_analysis import VideoFrameAnalyzer
 from video_source import VideoSource
 
-VIDEO_SUFFIXES = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".mpeg", ".mpg"}
+DEFAULT_INPUTS = (
+    ROOT / "samples/img1.jpg",
+    ROOT / "samples/img2.jpg",
+    ROOT / "samples/vid1.mp4",
+    ROOT / "samples/vid3.mp4",
+)
 
 
 def _source_image(path: Path, frame_index: int) -> tuple[Image.Image, float | None]:
@@ -178,13 +184,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "inputs", nargs="*", type=Path,
-        default=[ROOT / "samples/img1.jpg", ROOT / "samples/img2.jpg", ROOT / "samples/vid1.mp4", ROOT / "samples/vid2.mp4"],
+        help=(
+            "Input images or videos (default: existing files from samples/img1.jpg, "
+            "samples/img2.jpg, samples/vid1.mp4, samples/vid3.mp4)"
+        ),
     )
     parser.add_argument("--frame", type=int, default=30, help="Decoded video frame index")
     parser.add_argument("--width", type=int, default=80)
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--background", type=int, nargs=3, default=(0, 0, 0))
-    parser.add_argument("--output", type=Path, default=ROOT / "output/ai_assisted_adaptive")
+    parser.add_argument(
+        "--output", type=Path, default=ROOT / "output/ai_assisted_adaptive_run",
+        help="Directory for comparison images and metrics (default: output/ai_assisted_adaptive_run)",
+    )
     parser.add_argument(
         "--live-gemini", action="store_true",
         help="Send each selected source frame to Gemini for real model guidance",
@@ -194,12 +206,23 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("frame must be nonnegative; width and font size must be positive")
     if args.live_gemini and not os.environ.get("GEMINI_API_KEY"):
         parser.error("--live-gemini requires GEMINI_API_KEY")
+    inputs = list(args.inputs)
+    if not inputs:
+        for candidate in DEFAULT_INPUTS:
+            if candidate.is_file():
+                inputs.append(candidate)
+            else:
+                print(f"Skipping missing default input: {candidate}", file=sys.stderr)
+        if not inputs:
+            parser.error("no default sample inputs found; pass input paths explicitly")
+    else:
+        missing = [path for path in inputs if not path.is_file()]
+        if missing:
+            parser.error(f"input not found: {missing[0]}")
     provider = GeminiGuidanceProvider(os.environ["GEMINI_API_KEY"]) if args.live_gemini else None
     results = []
     try:
-        for path in args.inputs:
-            if not path.is_file():
-                parser.error(f"input not found: {path}")
+        for path in inputs:
             results.append(compare_one(
                 path, frame_index=args.frame, output_root=args.output,
                 width=args.width, font_size=args.font_size,

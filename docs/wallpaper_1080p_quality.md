@@ -29,14 +29,21 @@ slower for a full-screen grid.
 
 ```sh
 .venv/bin/python wallpaper.py samples/img2.jpg
-.venv/bin/python wallpaper.py samples/vid1.mp4 --loop
-.venv/bin/python wallpaper.py samples/vid1.mp4 --width 80 --loop
+.venv/bin/python wallpaper.py samples/vid1.mp4            # loops by default
+.venv/bin/python wallpaper.py samples/vid1.mp4 --no-loop   # play once
+.venv/bin/python wallpaper.py samples/vid1.mp4 --width 80
 ```
 
-The preview command and its default width remain unchanged. Wallpaper mode
-uses the automatic grid by default, supports manual `--width`, and contain-fits
-the rendered frame so the source aspect ratio is preserved. Explicit widths
-larger than the screen are honored and use the renderer's existing fit scale.
+The preview command and its default width remain unchanged (`preview.py`
+video looping stays opt-in with `--loop`). Wallpaper mode uses the automatic
+grid by default, supports manual `--width`, and contain-fits the rendered frame
+so the source aspect ratio is preserved. Explicit widths larger than the
+screen are honored and use the renderer's existing fit scale. Video wallpaper
+also accepts `--fps`, `--font-size`, `--font-path`, `--color-mode`,
+`--background`, `--speed`, and the cache flags `--rebuild-cache`, `--live`,
+and `--clear-cache`; optional Gemini guidance follows `GEMINI_API_KEY` and can
+be disabled with `--no-ai-guidance`. See
+[`persistent_video_cache.md`](persistent_video_cache.md) for cache behavior.
 
 ## Visual comparison
 
@@ -48,7 +55,9 @@ existing outputs:
 ```
 
 The comparison script refuses to overwrite files already in its output
-directory. The recorded sample used `samples/img2.jpg` (1179×2556),
+directory and writes to a `wallpaper_1080p_quality_run` directory inside
+`output/` by default, so the recorded files below are not replaced. The
+recorded sample used `samples/img2.jpg` (1179×2556),
 DejaVu Sans Mono 16 px, a black background, truecolor, and a 1920×1080 target.
 The previous render used 80×91 cells; the automatic render used 49×56 cells.
 Mean absolute RGB error against the contained source panel was 6.96 for the
@@ -74,8 +83,8 @@ Run the reproducible three-mode benchmark at 1920×1080:
 
 ```sh
 .venv/bin/python benchmarks/benchmark_wallpaper_video_fhd.py samples/vid1.mp4 --frames 30 \
-  --json output/wallpaper_1080p_quality/video_benchmark.json \
-  --csv output/wallpaper_1080p_quality/video_benchmark.csv
+  --json /tmp/ascii-wallpaper-video-benchmark.json \
+  --csv /tmp/ascii-wallpaper-video-benchmark.csv
 ```
 
 It compares legacy 80-column rendering, Living-ASCII-enhanced 80-column
@@ -105,8 +114,9 @@ not accumulate a growing frame queue; visible motion is consequently choppy at
 this width. The manual width override provides a quality/performance choice.
 No resolution reduction is applied silently.
 
-The benchmark outputs are saved as
+The recorded benchmark outputs are saved as
 `output/wallpaper_1080p_quality/video_benchmark_30frames.json` and
-`output/wallpaper_1080p_quality/video_benchmark_30frames.csv`.
+`output/wallpaper_1080p_quality/video_benchmark_30frames.csv`; the command
+above writes to `/tmp` so it does not overwrite those tracked reports.
 These are measurements from this environment only, not general performance
 claims.

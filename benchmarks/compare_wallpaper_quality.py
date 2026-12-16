@@ -16,7 +16,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 import converter
-from preview import _animation_engine
+from preview import build_animation_engine
 from renderer import PygameRenderer, RendererConfig, rgb_to_xterm256
 from wallpaper_quality import calculate_wallpaper_grid
 
@@ -30,11 +30,9 @@ def _contained(image: Image.Image, size: tuple[int, int]) -> Image.Image:
 
 
 def _render(renderer: PygameRenderer, engine, size: tuple[int, int]) -> Image.Image:
-    renderer._window_size = size
-    renderer._screen = renderer._pygame.Surface(size)
-    renderer.render_frame(engine.generate_frame(0.0))
-    raw = renderer._pygame.image.tostring(renderer._screen, "RGB")
-    return Image.frombytes("RGB", size, raw)
+    renderer.resize_window(size)
+    raw, width, height = renderer.render_frame_rgb(engine.generate_frame(0.0))
+    return Image.frombytes("RGB", (width, height), raw)
 
 
 def _mae(first: Image.Image, second: Image.Image) -> float:
@@ -47,7 +45,10 @@ def main() -> int:
     parser.add_argument("--resolution", default="1920x1080")
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
-    parser.add_argument("--output", type=Path, default=ROOT / "output/wallpaper_1080p_quality")
+    parser.add_argument(
+        "--output", type=Path, default=ROOT / "output/wallpaper_1080p_quality_run",
+        help="Directory for comparison outputs (default: output/wallpaper_1080p_quality_run)",
+    )
     args = parser.parse_args()
     try:
         width, height = (int(value) for value in args.resolution.lower().split("x", 1))
@@ -55,6 +56,8 @@ def main() -> int:
         parser.error("--resolution must use WIDTHxHEIGHT")
     if width < 1 or height < 1 or args.font_size < 1:
         parser.error("resolution and font size must be positive")
+    if not args.image.is_file():
+        parser.error(f"image not found: {args.image}")
     source = converter.load_image(args.image)
     output = args.output.resolve()
     original_name = f"original_image{args.image.suffix.lower() or '.img'}"
@@ -77,11 +80,11 @@ def main() -> int:
         automatic_width, automatic_rows = calculate_wallpaper_grid(
             source.size, (width, height), renderer.cell_metrics
         )
-        previous = _animation_engine(
+        previous = build_animation_engine(
             args.image, 80, char_aspect_ratio=aspect,
             glyph_coverage=renderer.calibrate_glyph_coverage(converter.DEFAULT_CHARSET),
         )
-        updated = _animation_engine(
+        updated = build_animation_engine(
             args.image, automatic_width, char_aspect_ratio=aspect,
             glyph_coverage=atlas.coverage, charset=atlas.charset,
             glyph_atlas=atlas, source_image=source,

@@ -9,13 +9,16 @@ prints a notice because sampled image/video frames are sent to Google's Gemini
 API. Pass `--no-ai-guidance` to keep the source local even when the key is set.
 Without a key, the existing deterministic path runs normally.
 
-The default model is `gemini-3.5-flash-lite`; set `GEMINI_MODEL` to another
-vision model enabled for the API project. Availability and quotas depend on the
-model and project, so check the active limits in AI Studio. The request uses the
-standard-library HTTPS client, an application/json response schema, a 12-second
-request timeout, and a 512-pixel maximum analysis image dimension. The key is
-read from the environment and sent in the HTTP header; it is not written to the
-repository or included in error messages.
+The default model is `gemini-3.5-flash-lite` (a blank `GEMINI_MODEL` also falls
+back to the default); set `GEMINI_MODEL` to another vision model enabled for
+the API project. The live comparison checks recorded
+below explicitly overrode the model to `gemini-3.8-flash` through
+`GEMINI_MODEL`; they were not run with the default model. Availability and
+quotas depend on the model and project, so check the active limits in AI
+Studio. The request uses the standard-library HTTPS client, an application/json
+response schema, a 12-second request timeout, and a 512-pixel maximum analysis
+image dimension. The key is read from the environment and sent in the HTTP
+header; it is not written to the repository or included in error messages.
 
 ```sh
 # With GEMINI_API_KEY already set in your environment:
@@ -110,9 +113,10 @@ available, Python-traced memory, API request time, and applied-guidance count.
 Fixture mode measures local rendering overhead only; it does not estimate live
 Gemini latency, availability, quota, or server cost.
 
-One measured run on this checkout used `samples/vid1.mp4` (720×408, 30 FPS),
-ASCII width 80, and 30 frames. Baseline measured 30.47 FPS, zero drops, and
-15.0 ms mean playback latency. The enhanced direction/flow renderer measured
+One measured run on this checkout used `samples/vid1.mp4` (720×408, 30 FPS in
+that historical run; the current sample file is 736×414), ASCII width 80, and
+30 frames. Baseline measured 30.47 FPS, zero drops, and 15.0 ms mean playback
+latency. The enhanced direction/flow renderer measured
 29.71 FPS, one drop, and 38.2 ms mean latency. Fixture-guided rendering
 measured 28.52 FPS, one drop, 47.7 ms mean latency, 28.0 ms mean
 conversion/analysis/flow/render time, and 85.2% process CPU. Its deterministic
@@ -132,13 +136,20 @@ Generate same-source baseline, enhanced, and guidance-directed renderings:
 .venv/bin/python benchmarks/compare_ai_guidance.py --width 80 --frame 30
 ```
 
-This default uses clearly identified hand-labelled fixture masks and makes no
-network request. Use `--live-gemini` only when you want to upload those frames
-for a real model comparison. Outputs and measurements are in
-`output/ai_assisted_adaptive/`.
+This default uses clearly identified hand-labelled fixture masks, existing
+files from `samples/` (`img1.jpg`, `img2.jpg`, `vid1.mp4`, `vid3.mp4`), and
+makes no network request; the historical `vid2` sample is not present in the
+current `samples/` directory. Use `--live-gemini` only when you want to upload
+those frames for a real model comparison. The script writes a new run to an
+`ai_assisted_adaptive_run` directory inside `output/` by default so the
+recorded `output/ai_assisted_adaptive/` files are not overwritten; pass
+`--output` to choose another directory. Outputs and measurements from the
+recorded run are in `output/ai_assisted_adaptive/`.
 
 On this checkout, the fixture comparison used `img1.jpg`, `img2.jpg`, and frame
-30 (PTS 1.0 s) from `vid1.mp4` and `vid2.mp4`. The existing enhanced renderer
+30 (PTS 1.0 s) from `vid1.mp4` and the historical `vid2` sample (whose visual
+outputs remain under `output/ai_assisted_adaptive/vid2_frame0030/`). The
+existing enhanced renderer
 already has much lower rendered RGB error than the old baseline. Fixture
 guidance changed 114/3,360 and 6/7,280 glyphs on the still samples, with no
 change in measured mean RGB error. It changed 318/1,920 and 185/1,920 glyphs on

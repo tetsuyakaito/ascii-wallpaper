@@ -113,6 +113,30 @@ def make_ascii_rasters(width: int, height: int, count: int) -> tuple[list[Image.
     return frames, timestamps
 
 
+def _open_video_output(
+    path: Path,
+    *,
+    codec: str,
+    container_format: str,
+    width: int,
+    height: int,
+    pixel_format: str,
+    codec_options: dict[str, str] | None = None,
+):
+    """Open an output container and configure a millisecond-timebase stream."""
+    output = av.open(str(path), mode="w", format=container_format)
+    # AVI time base is millisecond-granular for VFR; avoid rounding 33/67 ms
+    # frame timestamps onto a nominal 30 FPS grid.
+    stream = output.add_stream(codec, rate=1000)
+    stream.codec_context.width = width
+    stream.codec_context.height = height
+    stream.codec_context.pix_fmt = pixel_format
+    if codec_options is not None:
+        stream.codec_context.options = codec_options
+    stream.time_base = Fraction(1, 1000)
+    return output, stream
+
+
 def make_source_excerpt(source_path: Path, frame_limit: int) -> tuple[tempfile.TemporaryDirectory, Path]:
     """Stream a lossless short input excerpt for isolated memory measurements."""
     from video_source import VideoSource
@@ -120,12 +144,11 @@ def make_source_excerpt(source_path: Path, frame_limit: int) -> tuple[tempfile.T
     temporary = tempfile.TemporaryDirectory(prefix="ascii-wallpaper-source-excerpt-")
     output_path = Path(temporary.name) / "excerpt.avi"
     with VideoSource(source_path) as source:
-        output = av.open(str(output_path), mode="w", format="avi")
-        stream = output.add_stream("png", rate=1000)
-        stream.codec_context.width = source.metadata.width
-        stream.codec_context.height = source.metadata.height
-        stream.codec_context.pix_fmt = "rgb24"
-        stream.time_base = Fraction(1, 1000)
+        output, stream = _open_video_output(
+            output_path, codec="png", container_format="avi",
+            width=source.metadata.width, height=source.metadata.height,
+            pixel_format="rgb24",
+        )
         first_timestamp = None
         for frame in source:
             if first_timestamp is None:
@@ -155,15 +178,12 @@ def _encode_video(
 ) -> dict[str, Any]:
     started = time.perf_counter()
     cpu_started = time.process_time()
-    output = av.open(str(path), mode="w", format=container_format)
-    # AVI time base is millisecond-granular for VFR; avoid rounding 33/67 ms
-    # frame timestamps onto a nominal 30 FPS grid.
-    stream = output.add_stream(codec, rate=1000)
-    stream.codec_context.width, stream.codec_context.height = frames[0].size
-    stream.codec_context.pix_fmt = pixel_format
-    if codec_options is not None:
-        stream.codec_context.options = codec_options
-    stream.time_base = Fraction(1, 1000)
+    width, height = frames[0].size
+    output, stream = _open_video_output(
+        path, codec=codec, container_format=container_format,
+        width=width, height=height, pixel_format=pixel_format,
+        codec_options=codec_options,
+    )
     for image, pts in zip(frames, timestamps):
         frame = av.VideoFrame.from_image(image)
         frame.pts = pts
@@ -279,7 +299,7 @@ def benchmark_png_sequence(
 
 
 def compare_actual_cache_formats(cache_video: Path, frame_limit: int) -> dict[str, Any]:
-    """Compare lossless FFV1, H.264 RGB, PNG, and PNG sequences on real pixels."""
+    """Compare lossless H.264 RGB, FFV1, PNG/AVI, and PNG sequences on real pixels."""
     from video_source import VideoSource
 
     with VideoSource(cache_video) as source:
@@ -293,13 +313,11 @@ def compare_actual_cache_formats(cache_video: Path, frame_limit: int) -> dict[st
         temporary = tempfile.TemporaryDirectory(prefix=f"ascii-cache-{name}-")
         output_path = Path(temporary.name) / f"sample{suffix}"
         started, cpu_started = time.perf_counter(), time.process_time()
-        output = av.open(str(output_path), mode="w", format=container_format)
-        stream = output.add_stream(codec, rate=1000)
-        stream.codec_context.width, stream.codec_context.height = resolution
-        stream.codec_context.pix_fmt = pixel_format
-        if codec_options is not None:
-            stream.codec_context.options = codec_options
-        stream.time_base = Fraction(1, 1000)
+        output, stream = _open_video_output(
+            output_path, codec=codec, container_format=container_format,
+            width=resolution[0], height=resolution[1],
+            pixel_format=pixel_format, codec_options=codec_options,
+        )
         count = 0
         first_timestamp = None
         with VideoSource(cache_video) as source:
@@ -631,7 +649,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--compare-cache", type=Path,
-        help="Compare FFV1 and PNG-frame storage using actual cached ASCII frames",
+        help="Compare lossless H.264 RGB, FFV1, PNG/AVI, and PNG-sequence storage using actual cached ASCII frames",
     )
     parser.add_argument("--frames", type=int, default=90, help="Synthetic codec benchmark frame count")
     parser.add_argument("--font-size", type=int, default=16)
@@ -656,6 +674,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--source-frames cannot be combined with --persist-cache")
     if args.source_only and not args.source:
         parser.error("--source-only requires --source")
+    if args.source is not None and not args.source.is_file():
+        parser.error(f"source video not found: {args.source}")
+    if args.compare_cache is not None and not args.compare_cache.is_file():
+        parser.error(f"cache video not found: {args.compare_cache}")
+    if args.csv and args.source_only:
+        parser.error("--csv needs the codec comparison; omit --source-only")
     report: dict[str, Any] = {}
     if not args.source_only:
         report["codec_comparison"] = benchmark_codecs(args.frames)
@@ -687,8 +711,6 @@ def main(argv: list[str] | None = None) -> int:
     if args.csv:
         args.csv.parent.mkdir(parents=True, exist_ok=True)
         with args.csv.open("w", newline="", encoding="utf-8") as output:
-            if "codec_comparison" not in report:
-                parser.error("--csv needs the codec comparison; omit --source-only")
             rows = report["codec_comparison"]["results"]
             writer = csv.DictWriter(output, fieldnames=list(rows[0]))
             writer.writeheader()

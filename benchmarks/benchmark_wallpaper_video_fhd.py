@@ -38,6 +38,7 @@ def _run_mode(
     font_path: Path | None,
 ) -> dict[str, object]:
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+    os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
     renderer = PygameRenderer(RendererConfig(
         resolution=RESOLUTION, font_size=font_size, font_path=font_path,
         color_mode="truecolor", background_color=(0, 0, 0),
@@ -161,6 +162,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.frames < 1 or args.font_size < 1:
         parser.error("--frames and --font-size must be positive")
+    if not args.video.is_file():
+        parser.error(f"video not found: {args.video}")
 
     if args._internal_mode:
         result = _run_mode(args.video, args._internal_mode, args.frames, args.font_size, args.font_path)

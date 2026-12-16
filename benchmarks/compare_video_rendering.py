@@ -71,10 +71,15 @@ def main() -> int:
     parser.add_argument("--font-path", type=Path)
     parser.add_argument("--color-mode", choices=("truecolor", "256color", "monochrome"), default="truecolor")
     parser.add_argument("--background", type=int, nargs=3, default=(0, 0, 0))
-    parser.add_argument("--output", type=Path, default=ROOT / "output/living_ascii_video")
+    parser.add_argument(
+        "--output", type=Path, default=ROOT / "output/living_ascii_video_run",
+        help="Directory for comparison images (default: output/living_ascii_video_run)",
+    )
     args = parser.parse_args()
     if args.frame < 0 or args.width < 1 or args.font_size < 1:
         parser.error("frame must be nonnegative; width and font size must be positive")
+    if not args.video.is_file():
+        parser.error(f"video not found: {args.video}")
     args.output.mkdir(parents=True, exist_ok=True)
     with VideoSource(args.video) as source:
         frame = None

@@ -598,7 +598,7 @@ python preview.py samples/img1.jpg
 Add video invocation:
 
 ``` bash
-python preview.py samples/video.mp4
+python preview.py samples/vid1.mp4
 ```
 
 Potential video options include: - ASCII width/resolution. -
@@ -820,8 +820,9 @@ the enhanced path (38 dropped frames, 90.6ms mean latency); the same-run
 existing-path baseline measured 29.30 FPS (1 drop, 44.1ms latency). Direction
 analysis averaged 27.0ms, flow 7.5ms, rendering 11.8ms, and full frame
 processing 67.0ms. Peak RSS was 182.6 MiB and Python traced memory was 8.5 MiB.
-At width 120 on `samples/vid2.mp4` (736×414), 15 requested frames measured
-6.98 FPS, 47 drops, and 157.3ms latency; direction analysis averaged 52.0ms.
+At width 120 on the historical `vid2` sample (736×414; not present in the
+current `samples/` directory), 15 requested frames measured 6.98 FPS, 47 drops,
+and 157.3ms latency; direction analysis averaged 52.0ms.
 Python allocation tracing runs outside timed playback. Re-run
 `python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30`
 after code or dependency changes; do not compare that baseline directly with
@@ -848,8 +849,10 @@ does not support `wlr-layer-shell`; it does not substitute fullscreen preview. X
 a borderless GTK desktop-type window with EWMH keep-below and sticky hints.
 GTK 3 and PyGObject are optional host integration requirements; GTK Layer Shell
 is additionally required on Wayland. Core `requirements.txt` is unchanged.
-Wallpaper output is automatically enlarged with centered, aspect-preserving
-cover behavior to fill the screen; excess edges are cropped.
+Wallpaper output is automatically sized from display/font/source geometry and
+contain-fitted with centered, aspect-preserving scaling; the full source
+remains visible without cropping. (Earlier cover scaling was removed in the
+Full HD quality phase; see Section 18.)
 Wallpaper video colors foreground glyph ink only and leaves the rest of each
 cell transparent to the configured background. The existing preview keeps its
 prior per-cell color reconstruction behavior.
@@ -857,11 +860,15 @@ prior per-cell color reconstruction behavior.
 The current Niri 26.04 Wayland session was exercised. `niri msg layers` listed
 namespace `ascii-wallpaper` under Bottom; a desktop screenshot showed the
 ASCII image, and a temporary Kitty window accepted input while wallpaper mode
-was active. After full-screen cover scaling, a video run at width 80 on the
-1707×1067 logical output rendered 142 frames at 5.3 FPS and dropped 670
-overdue frames in about 27 seconds. See
+was active. A video run at width 80 on the 1707×1067 logical output rendered
+142 frames at 5.3 FPS and dropped 670 overdue frames in about 27 seconds
+(measured during the earlier cover-scaled phase). See
 `docs/linux_wallpaper_mode.md` for support details and limits. The X11 path and
 other compositors were not available for live testing in this session.
+
+Video wallpaper loops by default (`--no-loop` plays once), and supports
+`--rebuild-cache`, `--live`, `--clear-cache`, and `--no-ai-guidance`; see
+Section 19 and `docs/persistent_video_cache.md`.
 
 ------------------------------------------------------------------------
 
@@ -873,7 +880,8 @@ user's preference; `--no-ai-guidance` disables it. When enabled, sampled frames
 are sent to Google's API and the CLI prints a notice. With no key, normal image,
 video, and wallpaper behavior remains in use. The provider uses Python's
 standard-library HTTPS client; core requirements are unchanged. The model is
-overridable with `GEMINI_MODEL`, default `gemini-3.5-flash-lite`.
+overridable with `GEMINI_MODEL`, default `gemini-3.5-flash-lite` (the live
+checks below explicitly used `gemini-3.8-flash`, not the default).
 
 `scene_guidance.py` validates compact region metadata and rasterizes overlapping
 normalized polygons to output-cell importance/detail maps. `ai_guidance.py`
@@ -891,10 +899,12 @@ The full suite passed with **186 tests**. Before/after renders using local,
 hand-labelled fixture masks are under `output/ai_assisted_adaptive/`; these test
 how guidance affects the renderer and do not establish Gemini segmentation
 quality. On
-`vid1.mp4` frame 30 and `vid2.mp4` frame 30, fixture guidance changed 318/1,920
-and 185/1,920 glyphs and lowered measured mean RGB error from 11.731 to 11.587
-and 11.982 to 11.822, respectively. On the two still samples the measured RGB
-error did not change.
+`vid1.mp4` frame 30 and the historical `vid2` sample's frame 30 (outputs remain
+under `output/ai_assisted_adaptive/vid2_frame0030/`; the sample itself is not in
+the current `samples/` directory), fixture guidance changed 318/1,920 and
+185/1,920 glyphs and lowered measured mean RGB error from 11.731 to 11.587 and
+11.982 to 11.822, respectively. On the two still samples the measured RGB error
+did not change.
 
 The `--fixture-ai-guidance` video benchmark makes no network requests. The
 latest 720×408, width-80, 30-frame run measured 30.47 FPS, zero drops, and
@@ -1018,5 +1028,78 @@ without re-running ASCII conversion; its old file is removed after validation.
 Other prior per-width/color/AI variants remain until used or cleared. The
 XDG cache may therefore retain variants for other settings; `--clear-cache`
 removes completed entries for the selected source. Benchmarks and first-frame
-comparison are under `output/video_cache/optimization/`. See
-`docs/persistent_video_cache.md` for measurements and limitations.
+comparison are under `output/video_cache/optimization/`; the actual-cache
+codec comparison report is `output/video_cache/optimization/codec_comparison.json`.
+See `docs/persistent_video_cache.md` for measurements and limitations.
+
+------------------------------------------------------------------------
+
+## 20. Packaging, tests, and known limitations / audit follow-ups (2026-12-16)
+
+- Packaging/dev UX: `pyproject.toml` declares project metadata, a flat-module
+  setuptools layout, `pythonpath = ["."]`/`testpaths = ["tests"]` pytest
+  settings, basic Ruff settings, and optional `dev`/`flow` extras.
+  `requirements-dev.txt` adds only `pytest`; `requirements.txt` remains the
+  core dependency list (`pygame-ce`, `Pillow`, `av`, no audio). `.github/workflows/ci.yml`
+  runs pytest on Python 3.14 with dummy SDL drivers. `run_preview.sh` and
+  `run_preview.fish` now verify `pygame`, `PIL`, and `av`; the stray text at
+  the end of the fish script was removed.
+- Test counts: the counts in Sections 3, 15, 17, and 18 are historical
+  per-phase snapshots. On 2026-12-16, before this audit wave, the baseline was
+  214 passing tests with dummy SDL environment variables. After the audit
+  fixes and regression tests, 325 tests pass without dummy SDL env vars. Run
+  `.venv/bin/python -m pytest -q` from the repository root (headless runs can
+  set `SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy`).
+- Missing historical sample: the `vid2` sample referenced by earlier
+  measurements is not present in the current `samples/` directory; those
+  results and saved outputs are preserved as historical records. Current
+  tracked samples are `samples/9.mp4`, `samples/img1.jpg`, `samples/img2.jpg`,
+  `samples/vid1.mp4`, `samples/vid3.mp4`, and `samples/vid7.mp4`; large local
+  videos `samples/vid4.mp4`, `vid5.mp4`, `vid6.mp4`, and `vid8.mp4` remain on
+  disk but are ignored/untracked. Benchmark comparison defaults point at
+  existing tracked samples and fail clearly (or skip missing default
+  candidates) rather than crashing on absent paths.
+- Generated artifacts and repository size: `output/` (about 33 MiB of
+  historical artifacts) and the large local sample videos are ignored and
+  untracked from HEAD while files remain on disk; earlier commits retain the
+  historical artifacts. Removing them from tracking does not shrink existing
+  Git history unless history is rewritten. Large samples could alternatively
+  be moved to external storage/Git LFS.
+- Documentation paths: benchmark/comparison commands in docs write new reports
+  to `/tmp` or a separate `output/` run directory by default so tracked
+  historical reports are not overwritten. Earlier docs references to the old
+  actual-cache comparison filename, the missing `vid2` sample, cover scaling,
+  and non-existent video sample examples were corrected or labelled historical.
+- Model default vs tested model: the code default is `gemini-3.5-flash-lite`;
+  live checks documented in Section 17 overrode `GEMINI_MODEL` to
+  `gemini-3.8-flash`. They validate the override path, not the default model.
+  Default-model behavior against the live API remains unverified here.
+- Environment limits: GTK Wayland/X11 wallpaper surfaces, compositor
+  presentation latency, and live AI model quotas/quality were not exercisable
+  headlessly; existing live observations are single-session/single-sample
+  evidence. Audio remains explicitly excluded.
+
+## 21. Audit fix wave (2026-12-16)
+
+- Pygame initialization now starts only display/font subsystems, never audio;
+  real-Pygame lifecycle tests pass without `SDL_AUDIODRIVER=dummy`, and the old
+  shutdown hang is gone. Glyph surfaces are cached by glyph mask and tinted per
+  color, with cached 256-color quantization; `PygameRenderer.render_frame_rgb`
+  provides a public offscreen RGB capture path.
+- AI guidance now affects the calibrated glyph matcher (`guidance_grid` detail
+  and glyph-family bias in NumPy and fallback paths); guided static images
+  reuse base cells through `AnimationEngine.with_config`/`with_strength_map`
+  without re-converting or changing charset. Scene guidance rasterization/warp
+  are vectorized/bbox-limited, density order uses measured coverage, and
+  worker/model/timeout validation was hardened.
+- Wallpaper live video takes the direct atlas path (no dead directional-profile
+  pass), palette coverage mismatch and blank `GEMINI_MODEL` fallback are fixed,
+  cache locking/atomic open/repack validation/encoder probe fallback were
+  hardened, forced rebuild failures preserve the prior valid cache, and
+  wallpaper display cleanup uses the public capture API.
+- Packaging/docs/CI, `.gitignore`, and wrappers were cleaned up; generated
+  `output/` and large sample videos are untracked local artifacts. See
+  `pyproject.toml`, `requirements-dev.txt`, `.github/workflows/ci.yml`, and
+  `docs/` for updated usage and limitations. Verification: 325 tests pass,
+  `compileall`/`git diff --check` clean, and short FHD/cache benchmarks ran
+  end-to-end.

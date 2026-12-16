@@ -5,3 +5,20 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Packaging build artifacts
+*.egg-info/
+build/
+dist/
+
+# Generated benchmark/comparison artifacts (files stay on disk)
+output/
+
+# Large local sample videos (files stay on disk; not needed for the test suite)
+samples/vid4.mp4
+samples/vid5.mp4
+samples/vid6.mp4
+samples/vid8.mp4

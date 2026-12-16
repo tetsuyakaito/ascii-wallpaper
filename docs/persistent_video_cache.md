@@ -110,16 +110,19 @@ The repeatable benchmark is:
 .venv/bin/python benchmarks/benchmark_video_cache.py
 .venv/bin/python benchmarks/benchmark_video_cache.py \
   --compare-cache ~/.cache/ascii-wallpaper/pre-rendered/<source>/<key>.mkv \
-  --json output/video_cache/codec_comparison.json
+  --json /tmp/ascii-wallpaper-codec-comparison.json
 .venv/bin/python benchmarks/benchmark_video_cache.py \
   --source samples/vid1.mp4 --persist-cache \
-  --json output/video_cache/video_benchmark.json
+  --json /tmp/ascii-wallpaper-video-benchmark.json
 ```
 
 `--source-frames 30` creates a temporary lossless excerpt to measure a shorter
 full-resolution generation and memory sample. `--source-only` skips the
 synthetic codec comparison. JSON and CSV output are supported; generated
 codec files and temporary caches are removed when each benchmark finishes.
+The commands above write reports to `/tmp` so they do not overwrite the
+recorded reports under `output/video_cache/`; pass `--json`/`--csv` under
+`output/` only when intentionally regenerating those tracked samples.
 
 ## Measurements on `samples/vid1.mp4`
 
@@ -159,12 +162,15 @@ grid measured 2.65 FPS, 298 dropped frames over the 30-frame comparison run,
 and 387 ms mean playback latency. A cache hit removes conversion from repeat
 launches. First-time glyph matching remains the largest generation cost. The
 cache format changed from `.avi` to `.mkv`. An exact-settings legacy PNG/AVI
-entry is repacked from its already-rendered frames on the next normal launch;
-conversion and glyph matching are skipped. The old pair is removed only after
-the replacement has passed frame, RGB-pixel, timestamp, and metadata checks.
-Other settings variants remain until used or cleared. `--rebuild-cache` skips
-this migration and performs a fresh raster render. No display resolution is
-silently reduced.
+entry with the current algorithm version is repacked from its already-rendered
+frames on the next normal launch; conversion and glyph matching are skipped.
+The old pair is removed only after the replacement has passed frame, RGB-pixel,
+timestamp, and metadata checks. The cache algorithm/matcher identity was bumped
+to v2 after guidance-aware matcher changes, so pre-v2 entries do not alias v2
+output; clear stale variants or let them be rebuilt. Other settings variants
+remain until used or cleared. `--rebuild-cache` skips this migration and
+performs a fresh raster render (a failed forced rebuild preserves the previous
+valid cache). No display resolution is silently reduced.
 
 ## Visual verification
 
@@ -186,9 +192,11 @@ Files are under `output/video_cache/visual/`:
 
 The optimization reports are under `output/video_cache/optimization/`:
 `render_before.json`, `render_after.json`, `render_comparison.json`, and
-`actual_codec_comparison.json`.
+`codec_comparison.json` (the actual-cache codec comparison report).
 
-The complete measured reports are `output/video_cache/vid1_benchmark.json`,
+The complete measured reports are `output/video_cache/codec_comparison.json`,
+`output/video_cache/codec_comparison.csv`,
+`output/video_cache/vid1_benchmark.json`,
 `output/video_cache/vid1_cache_hit_benchmark.json`,
 `output/video_cache/actual_cache_codec_comparison_final.json`, and
 `output/video_cache/fhd_generation_memory_30_frames.json`.
@@ -196,10 +204,11 @@ The complete measured reports are `output/video_cache/vid1_benchmark.json`,
 ## Limitations
 
 - The old PNG/AVI sample cache is approximately 618.5 MiB for 13.1 seconds. An
-  exact-settings cache is replaced by a validated H.264 cache on the next
-  normal launch; unrelated resolution/color/AI variants remain until used or
-  cleared. New H.264 caches were 86% smaller in the 90-frame codec comparison;
-  longer-clip size varies with rendered content.
+  exact-settings current-algorithm PNG/AVI cache is replaced by a validated
+  H.264 cache on the next normal launch; pre-v2 entries and unrelated
+  resolution/color/AI variants remain until cleared or rebuilt. New H.264
+  caches were 86% smaller in the 90-frame codec comparison; longer-clip size
+  varies with rendered content.
 - Glyph matching remains CPU-intensive, especially with manual widths well
   above the automatic display-derived grid.
 - Cache decode throughput excludes GTK pixbuf presentation and compositor
@@ -210,3 +219,10 @@ The complete measured reports are `output/video_cache/vid1_benchmark.json`,
   playback never calls Gemini.
 - Lossless H.264 RGB, FFV1, PNG/AVI, and PNG sequence performance varies with
   source raster detail, color entropy, CPU, and storage.
+- Building this cache format requires a PyAV/FFmpeg build that provides
+  `libx264rgb`. On a build without that encoder, the persistent cache path
+  reports the codec error or falls back to live playback; use `--live` or a
+  PyAV/FFmpeg build with `libx264rgb` enabled.
+- The cache raster is generated for the fixed 1920×1080 target and presented
+  contain-fitted on the active display; it is not re-rendered at each
+  display's native resolution.

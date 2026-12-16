@@ -15,9 +15,9 @@ PyAV (`av==19.1.0`) binds the FFmpeg libraries. The available formats and codecs
 ## Usage
 
 ```sh
-python preview.py samples/video.mp4 --width 120 --font-size 16 --color-mode truecolor
-python preview.py samples/video.mkv --fullscreen --loop --speed 1.25
-python preview.py samples/img1.jpg --width 120
+.venv/bin/python preview.py samples/vid1.mp4 --width 120 --font-size 16 --color-mode truecolor
+.venv/bin/python preview.py samples/vid3.mp4 --fullscreen --loop --speed 1.25
+.venv/bin/python preview.py samples/img1.jpg --width 120
 ```
 
 Video controls: Space or P pauses/resumes, R restarts, Escape exits. `--loop` loops video input; `--speed` scales timestamp scheduling. Existing image input still uses `AnimationEngine` and retains its existing behavior.
@@ -26,13 +26,25 @@ The playback API (`VideoPlayback`) accepts a `VideoSource`, an existing renderer
 
 ## Tests and benchmark
 
-Run `pytest -v`. Video tests create a small MPEG-4 fixture in a temporary directory and also use fake timestamped sources and a simulated monotonic clock. They cover metadata, decoding, restart, cleanup, irregular timestamps, behind-schedule frame drops, pause/resume, looping, and bad input without depending on the sample videos.
+Run `.venv/bin/python -m pytest -q` from the repository root (headless
+environments can set `SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy`). Video
+tests create a small MPEG-4 fixture in a temporary directory and also use fake
+timestamped sources and a simulated monotonic clock. They cover metadata,
+decoding, restart, cleanup, irregular timestamps, behind-schedule frame drops,
+pause/resume, looping, and bad input without depending on the sample videos.
 
-Run `python benchmarks/benchmark_video.py [VIDEO] --width 120 --frames 120`. It reports measured decode and conversion timings, end-to-end playback processing, rendering time, achieved FPS, dropped frames, playback latency, and Python traced peak memory. It can save one result as JSON (`--json path`) or CSV (`--csv path`). Decode and conversion-only samples are timed separately; end-to-end playback uses the actual renderer. `tracemalloc` does not include all native FFmpeg/Pygame allocations, so its value is not total process RSS.
+Run `.venv/bin/python benchmarks/benchmark_video.py [VIDEO] --width 120 --frames 120`. It reports measured decode and conversion timings, end-to-end playback processing, rendering time, achieved FPS, dropped frames, playback latency, and Python traced peak memory. It can save one result as JSON (`--json path`) or CSV (`--csv path`). Decode and conversion-only samples are timed separately; end-to-end playback uses the actual renderer. `tracemalloc` does not include all native FFmpeg/Pygame allocations, so its value is not total process RSS.
 
 ## Measured sample
 
-On this workspace's `samples/vid1.mp4` (720×408, 30 FPS), a 30-frame playback benchmark at ASCII width 80 measured 1.7 ms mean decode and 63.9 ms mean ASCII conversion in isolated samples. The end-to-end run measured 7.21 FPS, 91 dropped frames, 149.5 ms mean playback latency, and 132.5 ms mean conversion-plus-rendering. Python traced peak memory was 8.45 MiB; native FFmpeg/Pygame allocations are excluded. This run did not sustain the source's 30 FPS. Renderer and display environment affect the results; no real-time playback claim is made.
+On this workspace's `samples/vid1.mp4` (720×408, 30 FPS in that historical
+run; the current sample file is 736×414), a 30-frame playback benchmark at
+ASCII width 80 measured 1.7 ms mean decode and 63.9 ms mean ASCII conversion in
+isolated samples. The end-to-end run measured 7.21 FPS, 91 dropped frames,
+149.5 ms mean playback latency, and 132.5 ms mean conversion-plus-rendering.
+Python traced peak memory was 8.45 MiB; native FFmpeg/Pygame allocations are
+excluded. This run did not sustain the source's 30 FPS. Renderer and display
+environment affect the results; no real-time playback claim is made.
 
 ## Current limitations
 

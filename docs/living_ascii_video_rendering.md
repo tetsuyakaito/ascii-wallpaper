@@ -58,7 +58,9 @@ frame's direction-aware choice. OpenCV and NumPy are optional; install them
 with:
 
 ```sh
-python -m pip install -r requirements-optical-flow.txt
+.venv/bin/python -m pip install -r requirements-optical-flow.txt
+# or, with the project metadata extra:
+# .venv/bin/python -m pip install -e ".[flow]"
 ```
 
 Without OpenCV, direction analysis still runs using Pillow and Python and
@@ -71,15 +73,18 @@ audited Linux x86-64 wheel), so it is not included in `requirements.txt`.
 Existing video CLI arguments continue to work:
 
 ```sh
-python preview.py samples/vid1.mp4 --width 80 --color-mode truecolor
-python benchmarks/compare_video_rendering.py samples/vid1.mp4 --frame 30 --width 80
-python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30
-pytest -v
+.venv/bin/python preview.py samples/vid1.mp4 --width 80 --color-mode truecolor
+.venv/bin/python benchmarks/compare_video_rendering.py samples/vid1.mp4 --frame 30 --width 80
+.venv/bin/python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30
+.venv/bin/python -m pytest -q
 ```
 
 The comparison command writes the decoded source frame, baseline output,
-Living-ASCII output, and side-by-side image to `output/living_ascii_video/`.
-Both outputs use the same frame, font, dimensions, background, and colour mode.
+Living-ASCII output, and side-by-side image to a `living_ascii_video_run`
+directory inside `output/` by default (use `--output` to choose another
+directory), leaving the recorded outputs under `output/living_ascii_video/`
+untouched. Both outputs use the same frame, font, dimensions, background, and
+colour mode.
 The benchmark reports decode, conversion, direction, flow, render, total
 processing, latency, FPS, dropped frames, CPU, process peak RSS, and Python
 traced memory. Python allocation tracing runs separately from timed playback
@@ -112,9 +117,10 @@ threads. `nvidia-smi` reported 0% during its two point samples; this is not a
 continuous GPU-utilization measurement. Process RSS includes Pygame, FFmpeg,
 OpenCV, and other native allocations and has a high-water mark.
 
-A second scaling run used `samples/vid2.mp4` (736×414), width 120, and 15
-requested frames. Baseline measured 16.18 FPS, 12 drops, and 75.1 ms latency;
-the enhanced path measured 6.98 FPS, 47 drops, and 157.3 ms latency. Direction
+A second scaling run used the historical `vid2` sample (736×414; not
+present in the current `samples/` directory), width 120, and 15 requested
+frames. Baseline measured 16.18 FPS, 12 drops, and 75.1 ms latency; the
+enhanced path measured 6.98 FPS, 47 drops, and 157.3 ms latency. Direction
 analysis averaged 52.0 ms, flow 7.1 ms, conversion 41.6 ms, and rendering
 23.1 ms. Peak process RSS was 330.5 MiB and Python traced peak was 9.2 MiB.
 The result shows that increased grid size is still expensive in this
