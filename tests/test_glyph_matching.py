@@ -14,6 +14,7 @@ from glyph_matching import (
     calibrate_glyph_atlas,
     match_image_cells,
 )
+from scene_guidance import GuidanceGrid
 from wallpaper_quality import calculate_wallpaper_grid
 
 
@@ -128,6 +129,98 @@ def test_color_modes_keep_rgb_or_quantize_the_fitted_foreground() -> None:
         quantize_rgb=lambda rgb: (255, 0, 0),
     )
     assert (quantized[0][0].red, quantized[0][0].green, quantized[0][0].blue) == (255, 0, 0)
+
+
+def _guidance_test_atlas() -> GlyphAtlas:
+    return GlyphAtlas((
+        GlyphAtlasEntry(
+            "L", bytes((255, 0, 255, 0)), 0.5, 0.0, 0.2, 0.2,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+        GlyphAtlasEntry(
+            "R", bytes((0, 255, 0, 255)), 0.5, 0.0, 0.9, 0.9,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+    ), (2, 2), "font", 12, True)
+
+
+def _guidance_test_image() -> Image.Image:
+    image = Image.new("RGB", (2, 2), (0, 0, 0))
+    image.putdata([(255, 0, 0), (0, 255, 0), (255, 0, 0), (0, 255, 0)])
+    return image
+
+
+@pytest.mark.parametrize("disable_numpy", [False, True])
+def test_guidance_bias_changes_synthetic_atlas_characters_and_colors(
+    monkeypatch, disable_numpy: bool
+) -> None:
+    if disable_numpy:
+        monkeypatch.setitem(sys.modules, "numpy", None)
+    atlas = _guidance_test_atlas()
+    image = _guidance_test_image()
+    cells = [[converter.RenderedCell(" ", 0, 0, 0)]]
+    unguided, _ = match_image_cells(image, cells, atlas)
+    assert unguided[0][0].character == "L"
+    assert (unguided[0][0].red, unguided[0][0].green) == (255, 0)
+
+    guidance = GuidanceGrid(
+        importance=((1.0,),),
+        detail=((1.0,),),
+        glyph_family=(("texture",),),
+    )
+    guided, _ = match_image_cells(image, cells, atlas, guidance_grid=guidance)
+    assert guided[0][0].character == "R"
+    assert (guided[0][0].red, guided[0][0].green) == (0, 255)
+
+    simple = GuidanceGrid(
+        importance=((1.0,),),
+        detail=((1.0,),),
+        glyph_family=(("simple",),),
+    )
+    simple_result, _ = match_image_cells(image, cells, atlas, guidance_grid=simple)
+    assert simple_result[0][0].character == "L"
+
+
+def test_guidance_bias_preserves_preferred_and_color_fitting() -> None:
+    tied_atlas = GlyphAtlas((
+        GlyphAtlasEntry(
+            "L", bytes((255, 0, 255, 0)), 0.5, 0.0, 0.5, 0.5,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+        GlyphAtlasEntry(
+            "R", bytes((0, 255, 0, 255)), 0.5, 0.0, 0.5, 0.5,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+    ), (2, 2), "font", 12, True)
+    image = _guidance_test_image()
+    cells = [[converter.RenderedCell(" ", 0, 0, 0)]]
+    guidance = GuidanceGrid(
+        importance=((1.0,),),
+        detail=((1.0,),),
+        glyph_family=(("texture",),),
+    )
+    # Tied guided scores keep the existing preferred-glyph tie-break.
+    preferred, _ = match_image_cells(
+        image, cells, tied_atlas,
+        preferred_characters=(("R",),),
+        guidance_grid=guidance,
+    )
+    assert preferred[0][0].character == "R"
+    # Foreground color is refitted against the selected glyph's mask.
+    assert (preferred[0][0].red, preferred[0][0].green) == (0, 255)
+
+
+def test_guidance_grid_dimensions_must_match_cells() -> None:
+    atlas = _guidance_test_atlas()
+    image = _guidance_test_image()
+    cells = [[converter.RenderedCell(" ", 0, 0, 0)]]
+    guidance = GuidanceGrid(
+        importance=((1.0, 1.0),),
+        detail=((1.0, 1.0),),
+        glyph_family=(("texture", "texture"),),
+    )
+    with pytest.raises(ValueError, match="Guidance importance grid dimensions"):
+        match_image_cells(image, cells, atlas, guidance_grid=guidance)
 
 
 def test_image_wallpaper_engine_uses_atlas_cells_as_its_animation_base() -> None:

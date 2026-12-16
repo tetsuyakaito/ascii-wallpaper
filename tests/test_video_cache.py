@@ -7,6 +7,8 @@ import hashlib
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 import weakref
 import gc
 
@@ -20,11 +22,17 @@ if str(PROJECT_ROOT) not in sys.path:
 av = pytest.importorskip("av")
 
 from cached_video_playback import CachedVideoPlayback
-from glyph_matching import GlyphAtlas, GlyphAtlasEntry
+from glyph_matching import PRINTABLE_ASCII, GlyphAtlas, GlyphAtlasEntry
 from video_cache import (
+    CACHE_ALGORITHM_VERSION,
+    GLYPH_MATCHER_VERSION,
     PreRenderedVideoCache,
     VideoCacheError,
+    VideoEncoderUnavailableError,
     build_pre_rendered_video,
+    ensure_video_encoder_available,
+    make_render_settings,
+    probe_video_encoder,
     repack_legacy_cache,
     sha256_file,
 )
@@ -409,3 +417,387 @@ def test_cached_playback_loops_using_source_duration() -> None:
     assert [frame.getpixel((0, 0))[0] for frame in renderer.frames] == [0, 1, 2, 0, 1]
     assert source.closed and renderer.closed
 
+
+
+def _write_legacy_cache(
+    tmp_path: Path,
+    source_video: Path,
+    *,
+    corrupt_pixels: bool = False,
+    metadata_overrides: dict | None = None,
+):
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    legacy_settings = _settings()
+    legacy_settings["video"] = {
+        "container": "avi", "codec": "png", "pixel_format": "rgb24", "audio": False,
+    }
+    legacy_identity = cache.identify(source_video, legacy_settings)
+    legacy_path = legacy_identity.source_directory / f"{legacy_identity.key}.avi"
+    legacy_path.parent.mkdir(parents=True)
+    legacy_metadata_path = legacy_identity.source_directory / f"{legacy_identity.key}.json"
+
+    output = av.open(str(legacy_path), mode="w", format="avi")
+    stream = output.add_stream("png", rate=1000)
+    stream.codec_context.width = 32
+    stream.codec_context.height = 24
+    stream.codec_context.pix_fmt = "rgb24"
+    stream.time_base = Fraction(1, 1000)
+    first_timestamp = None
+    frame_digest = hashlib.sha256()
+    timestamp_digest = hashlib.sha256()
+    frame_count = 0
+    with VideoSource(source_video) as source:
+        for source_frame in source:
+            if first_timestamp is None:
+                first_timestamp = source_frame.timestamp
+            relative = source_frame.timestamp - first_timestamp
+            timestamp_digest.update(f"{relative:.9f}\n".encode("ascii"))
+            image = source_frame.image.convert("RGB")
+            frame_digest.update(image.tobytes())
+            encoded_image = image
+            if corrupt_pixels:
+                encoded_image = image.copy()
+                encoded_image.putpixel((0, 0), (255, 255, 255))
+            frame = av.VideoFrame.from_image(encoded_image)
+            frame.pts = round(relative * 1000)
+            frame.time_base = Fraction(1, 1000)
+            for packet in stream.encode(frame):
+                output.mux(packet)
+            frame_count += 1
+    for packet in stream.encode():
+        output.mux(packet)
+    output.close()
+    legacy_stat = legacy_path.stat()
+    metadata = {
+        "complete": True,
+        "cache_key": legacy_identity.key,
+        "source_path": str(source_video.resolve()),
+        "source_sha256": legacy_identity.source_sha256,
+        "settings": legacy_identity.settings,
+        "output_resolution": [32, 24],
+        "output_container": "avi",
+        "output_codec": "png",
+        "output_pixel_format": "rgb24",
+        "output_bytes": legacy_stat.st_size,
+        "output_mtime_ns": legacy_stat.st_mtime_ns,
+        "output_frame_count": frame_count,
+        "timestamp_origin": first_timestamp,
+        "timestamp_error_max_seconds": 0.0,
+        "source_presentation_timestamps_sha256": timestamp_digest.hexdigest(),
+        "output_duration": 0.5,
+        "rendered_rgb_sha256": frame_digest.hexdigest(),
+        "ai_guidance_metrics": {"enabled": False},
+    }
+    if metadata_overrides:
+        metadata.update(metadata_overrides)
+    legacy_metadata_path.write_text(json.dumps(metadata), encoding="utf-8")
+    identity = cache.identify(source_video, _settings())
+    legacy = cache.find_legacy_lossless_entry(identity)
+    assert legacy is not None
+    return cache, identity, legacy, legacy_path, legacy_metadata_path
+
+
+def test_legacy_repack_rejects_corrupted_decoded_pixels(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    cache, identity, legacy, legacy_path, legacy_metadata_path = _write_legacy_cache(
+        tmp_path, vfr_video, corrupt_pixels=True
+    )
+    with pytest.raises(VideoCacheError, match="RGB pixels do not match"):
+        repack_legacy_cache(cache, identity, legacy)
+    video_path, metadata_path = cache.paths(identity)
+    assert not video_path.exists() and not metadata_path.exists()
+    assert legacy_path.exists() and legacy_metadata_path.exists()
+    leftovers = sorted(
+        path.name for path in identity.source_directory.iterdir()
+        if path.name != ".cache.lock"
+    )
+    assert leftovers == sorted([legacy_path.name, legacy_metadata_path.name])
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"rendered_rgb_sha256": "0" * 64}, "RGB pixels do not match"),
+        ({"output_frame_count": 5}, "frame count 4 does not match metadata frame count 5"),
+        (
+            {"source_presentation_timestamps_sha256": "not-a-hex-digest"},
+            "timestamp digest metadata is invalid",
+        ),
+    ],
+)
+def test_legacy_repack_rejects_mismatched_metadata(
+    tmp_path: Path, vfr_video: Path, overrides: dict, message: str
+) -> None:
+    cache, identity, legacy, legacy_path, legacy_metadata_path = _write_legacy_cache(
+        tmp_path, vfr_video, metadata_overrides=overrides
+    )
+    with pytest.raises(VideoCacheError, match=message):
+        repack_legacy_cache(cache, identity, legacy)
+    video_path, metadata_path = cache.paths(identity)
+    assert not video_path.exists() and not metadata_path.exists()
+    assert legacy_path.exists() and legacy_metadata_path.exists()
+    assert not [p for p in identity.source_directory.iterdir() if ".tmp-" in p.name]
+
+
+def test_legacy_repack_accepts_full_precision_source_timestamp_digest(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    # Legacy AVIs store millisecond-quantized timestamps, while the stored
+    # source digest covers full-precision source timestamps (e.g. 30 FPS).
+    # Repack must not compare those two different byte streams directly.
+    full_precision_digest = hashlib.sha256(b"0.033333333\n0.066666667\n").hexdigest()
+    cache, identity, legacy, legacy_path, legacy_metadata_path = _write_legacy_cache(
+        tmp_path,
+        vfr_video,
+        metadata_overrides={
+            "source_presentation_timestamps_sha256": full_precision_digest
+        },
+    )
+    entry, stats, was_hit = repack_legacy_cache(cache, identity, legacy)
+    assert was_hit is False
+    assert stats.frames == 4
+    assert cache.lookup(identity) is not None
+    assert not legacy_path.exists() and not legacy_metadata_path.exists()
+    assert entry.metadata["source_presentation_timestamps_sha256"] == full_precision_digest
+
+
+def test_failed_force_rebuild_preserves_existing_cache(
+    tmp_path: Path, vfr_video: Path, monkeypatch
+) -> None:
+    import video_cache
+
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(vfr_video, _settings())
+    original, _stats, _hit = build_pre_rendered_video(
+        cache, identity, _settings(), RasterRenderer(), _atlas()
+    )
+    original_video_bytes = original.video_path.read_bytes()
+    original_metadata = original.metadata_path.read_bytes()
+
+    with pytest.raises(VideoCacheError):
+        build_pre_rendered_video(
+            cache, identity, _settings(), RasterRenderer(fail=True), _atlas(), force=True
+        )
+    assert cache.lookup(identity) is not None
+    assert original.video_path.read_bytes() == original_video_bytes
+    assert original.metadata_path.read_bytes() == original_metadata
+
+    def fail_metadata(*_args, **_kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(video_cache, "_atomic_write_json", fail_metadata)
+    with pytest.raises(VideoCacheError, match="Could not build"):
+        build_pre_rendered_video(
+            cache, identity, _settings(), RasterRenderer(), _atlas(), force=True
+        )
+    assert cache.lookup(identity) is not None
+    assert original.video_path.read_bytes() == original_video_bytes
+    assert original.metadata_path.read_bytes() == original_metadata
+    assert not [p for p in identity.source_directory.iterdir() if ".bak-" in p.name]
+
+
+def test_failed_repack_after_video_replace_cleans_up_new_entry(
+    tmp_path: Path, vfr_video: Path, monkeypatch
+) -> None:
+    import video_cache
+
+    cache, identity, legacy, legacy_path, legacy_metadata_path = _write_legacy_cache(
+        tmp_path, vfr_video
+    )
+
+    def fail_metadata(*_args, **_kwargs):
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(video_cache, "_atomic_write_json", fail_metadata)
+    with pytest.raises(VideoCacheError, match="Could not repack"):
+        repack_legacy_cache(cache, identity, legacy)
+
+    video_path, metadata_path = cache.paths(identity)
+    assert not video_path.exists() and not metadata_path.exists()
+    assert legacy_path.exists() and legacy_metadata_path.exists()
+    assert not [p for p in identity.source_directory.iterdir() if ".tmp-" in p.name]
+
+
+def test_repack_removes_stale_temporary_files(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    cache, identity, legacy, _legacy_path, _legacy_metadata_path = _write_legacy_cache(
+        tmp_path, vfr_video
+    )
+    stale_video = identity.source_directory / f"{identity.key}.tmp-999-dead.mkv"
+    stale_json = identity.source_directory / f"{identity.key}.tmp-999-dead.json"
+    stale_video.write_bytes(b"partial")
+    stale_json.write_text("{}", encoding="utf-8")
+
+    entry, stats, was_hit = repack_legacy_cache(cache, identity, legacy)
+
+    assert was_hit is False
+    assert stats.frames == 4
+    assert not stale_video.exists() and not stale_json.exists()
+    assert cache.lookup(identity) is not None
+
+
+def test_generation_removes_stale_temporary_files(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(vfr_video, _settings())
+    identity.source_directory.mkdir(parents=True)
+    stale_video = identity.source_directory / f"{identity.key}.tmp-999-dead.mkv"
+    stale_video.write_bytes(b"partial")
+
+    entry, stats, was_hit = build_pre_rendered_video(
+        cache, identity, _settings(), RasterRenderer(), _atlas()
+    )
+
+    assert was_hit is False and stats.frames == 4
+    assert not stale_video.exists()
+    assert entry.video_path.exists()
+
+
+def test_probe_encoder_available_in_test_environment() -> None:
+    available, reason = probe_video_encoder()
+    assert available is True, reason
+    assert ensure_video_encoder_available() is None
+
+
+def test_unavailable_encoder_reports_clear_error_and_fails_before_writing(
+    tmp_path: Path, vfr_video: Path, monkeypatch
+) -> None:
+    import video_cache
+
+    monkeypatch.setattr(
+        video_cache, "probe_video_encoder", lambda: (False, "missing libx264rgb")
+    )
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(vfr_video, _settings())
+    with pytest.raises(VideoEncoderUnavailableError, match="missing libx264rgb"):
+        build_pre_rendered_video(cache, identity, _settings(), RasterRenderer(), _atlas())
+    assert not identity.source_directory.exists()
+
+    cache2, identity2, legacy, _legacy_path, _legacy_metadata_path = _write_legacy_cache(
+        tmp_path / "legacy", vfr_video
+    )
+    with pytest.raises(VideoEncoderUnavailableError, match="missing libx264rgb"):
+        repack_legacy_cache(cache2, identity2, legacy)
+
+
+def test_lookup_waits_for_exclusive_cache_lock(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(vfr_video, _settings())
+    identity.source_directory.mkdir(parents=True)
+    started = threading.Event()
+    finished = threading.Event()
+
+    def peek():
+        started.set()
+        result = cache.lookup(identity)
+        finished.set()
+        return result
+
+    with cache.locked(identity):
+        thread = threading.Thread(target=peek)
+        thread.start()
+        assert started.wait(1.0)
+        assert not finished.wait(0.05)
+    assert finished.wait(1.0)
+    thread.join(1.0)
+    assert not thread.is_alive()
+
+
+def test_open_cached_source_revalidates_and_opens_entry(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    identity = cache.identify(vfr_video, _settings())
+    with pytest.raises(VideoCacheError, match="disappeared"):
+        cache.open_cached_source(identity)
+
+    entry, _stats, _hit = build_pre_rendered_video(
+        cache, identity, _settings(), RasterRenderer(), _atlas()
+    )
+    source = cache.open_cached_source(identity, entry)
+    try:
+        frames = list(source)
+    finally:
+        source.close()
+    assert len(frames) == 4
+
+
+def test_cache_identity_tracks_guidance_and_version_identity(
+    tmp_path: Path, vfr_video: Path
+) -> None:
+    font = tmp_path / "test.ttf"
+    font.write_bytes(b"font bytes")
+    common = dict(
+        source_size=(32, 24),
+        grid_size=(8, 4),
+        output_resolution=(32, 24),
+        font_path=font,
+        font_size=12,
+        antialias=True,
+        cell_size=(2, 2),
+        charset=PRINTABLE_ASCII,
+        color_mode="truecolor",
+        background_color=(0, 0, 0),
+        monochrome_color=(230, 230, 230),
+        char_aspect_ratio=0.5,
+        width_override=None,
+    )
+    settings_off = make_render_settings(**common, ai_guidance_enabled=False)
+    settings_on = make_render_settings(
+        **common, ai_guidance_enabled=True, ai_model="gemini-test-a"
+    )
+    settings_model = make_render_settings(
+        **common, ai_guidance_enabled=True, ai_model="gemini-test-b"
+    )
+    assert settings_off["algorithm_version"] == CACHE_ALGORITHM_VERSION
+    assert settings_off["glyphs"]["matcher"] == GLYPH_MATCHER_VERSION
+    assert settings_off["ai_guidance"] is False
+    assert settings_on["ai_guidance"]["model"] == "gemini-test-a"
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    key_off = cache.identify(vfr_video, settings_off).key
+    key_on = cache.identify(vfr_video, settings_on).key
+    key_model = cache.identify(vfr_video, settings_model).key
+    assert len({key_off, key_on, key_model}) == 3
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"duration": 0},
+        {"duration": -0.5},
+        {"duration": float("nan")},
+        {"duration": float("inf")},
+        {"frame_rate": 0},
+        {"frame_rate": -10},
+        {"frame_rate": float("nan")},
+        {"frame_rate": float("inf")},
+        {"speed": 0},
+        {"speed": float("nan")},
+    ],
+)
+def test_cached_playback_rejects_invalid_timing_inputs(kwargs) -> None:
+    source, display = FakeCachedSource(), FakeRasterDisplay()
+    with pytest.raises(ValueError):
+        CachedVideoPlayback(source, display, clock=FakeClock(), sleeper=lambda _s: None, **kwargs)
+
+
+def test_cached_playback_ignores_invalid_source_timing_metadata() -> None:
+    class InvalidMetadataSource(FakeCachedSource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.metadata = type(
+                "Metadata", (), {"duration": float("nan"), "frame_rate": float("inf")}
+            )()
+
+    clock = FakeClock()
+    source, renderer = InvalidMetadataSource(), FakeRasterDisplay()
+    stats = CachedVideoPlayback(
+        source, renderer, loop=True, clock=clock, sleeper=clock.sleep
+    ).run(max_frames=4)
+    assert stats.frames_rendered == 4
+    assert [frame.getpixel((0, 0))[0] for frame in renderer.frames] == [0, 1, 2, 0]

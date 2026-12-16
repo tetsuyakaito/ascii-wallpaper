@@ -21,7 +21,7 @@ from video_playback import VideoPlayback
 from video_source import VideoFrame, VideoSource, VideoSourceError
 from video_analysis import DirectionCell, GlyphProfile, VideoFrameAnalyzer, analyze_directions
 import converter
-from scene_guidance import guidance_to_grid, parse_guidance
+from scene_guidance import GuidanceGrid, guidance_to_grid, parse_guidance
 from glyph_matching import GlyphAtlas, GlyphAtlasEntry
 
 
@@ -72,6 +72,60 @@ def test_video_source_restart_and_corrupted_input(tmp_path: Path, generated_vide
     bad.write_bytes(b"not a video")
     with pytest.raises(VideoSourceError):
         VideoSource(bad)
+
+
+def test_video_source_failed_restart_closes_partially_opened_resources(
+    generated_video: Path,
+) -> None:
+    class FailingStream:
+        def __init__(self) -> None:
+            self.closed = False
+            self.codec_context = type(
+                "Context", (), {"width": 32, "height": 24, "name": "mpeg4"}
+            )()
+            self.time_base = Fraction(1, 5)
+            self.average_rate = 5
+            self.base_rate = None
+            self.guessed_rate = None
+            self.duration = 1
+            self.start_time = 0
+
+        def close(self) -> None:
+            self.closed = True
+
+    class FailingContainer:
+        def __init__(self, stream: FailingStream) -> None:
+            self.closed = False
+            self.streams = type("Streams", (), {"video": [stream]})()
+
+        def decode(self, _stream):
+            raise RuntimeError("decode setup exploded")
+
+        def close(self) -> None:
+            self.closed = True
+
+    source = VideoSource(generated_video)
+    next(source)
+    stream = FailingStream()
+    container = FailingContainer(stream)
+
+    class FailingAv:
+        time_base = av.time_base
+
+        @staticmethod
+        def open(*_args, **_kwargs):
+            return container
+
+    source._av = FailingAv()
+    with pytest.raises(VideoSourceError, match="Could not restart video"):
+        source.restart()
+    assert container.closed
+    assert stream.closed
+    assert source._container is None
+    assert source._stream is None
+    with pytest.raises(StopIteration):
+        next(source)
+    source.close()
 
 
 class FakeClock:
@@ -268,6 +322,165 @@ def test_video_text_only_color_mode_leaves_cell_backgrounds_empty() -> None:
     assert cells
     assert all(cell.background is None for row in cells for cell in row)
     assert all((cell.red, cell.green, cell.blue) == (80, 120, 160) for row in cells for cell in row)
+
+
+def _guidance_atlas_fixture():
+    atlas = GlyphAtlas((
+        GlyphAtlasEntry(
+            "L", bytes((255, 0, 255, 0)), 0.5, 0.0, 0.2, 0.2,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+        GlyphAtlasEntry(
+            "R", bytes((0, 255, 0, 255)), 0.5, 0.0, 0.9, 0.9,
+            (0.0, 0.0), (0.0, 0.0), (2, 2),
+        ),
+    ), (2, 2), "font", 12, True)
+    image = Image.new("RGB", (2, 2), (0, 0, 0))
+    image.putdata([(255, 0, 0), (0, 255, 0), (255, 0, 0), (0, 255, 0)])
+    return atlas, image
+
+
+@pytest.mark.parametrize("directional_rendering", [False, True])
+def test_video_frame_analyzer_passes_guidance_to_atlas_matcher(
+    directional_rendering: bool,
+) -> None:
+    atlas, image = _guidance_atlas_fixture()
+    convert_frame = lambda _image, **_kwargs: [
+        [converter.RenderedCell(" ", 0, 0, 0)]
+    ]
+    analyzer = VideoFrameAnalyzer(
+        output_width=1,
+        char_aspect_ratio=.5,
+        temporal_stability=False,
+        directional_rendering=directional_rendering,
+        glyph_atlas=atlas,
+        convert_frame=convert_frame,
+    )
+    unguided = analyzer.convert(image)
+    assert unguided[0][0].character == "L"
+    assert (unguided[0][0].red, unguided[0][0].green) == (255, 0)
+    analyzer.set_guidance_grid(GuidanceGrid(
+        importance=((1.0,),),
+        detail=((1.0,),),
+        glyph_family=(("texture",),),
+    ))
+    guided = analyzer.convert(image)
+    assert guided[0][0].character == "R"
+    assert (guided[0][0].red, guided[0][0].green) == (0, 255)
+
+
+def test_playback_with_glyph_atlas_skips_profiles_and_legacy_cell_pass(monkeypatch) -> None:
+    atlas, image = _guidance_atlas_fixture()
+
+    class AtlasRenderer(FakeRenderer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.profile_calibrations = 0
+
+        def calibrate_video_glyph_profiles(self):
+            self.profile_calibrations += 1
+            raise AssertionError("atlas playback must not calibrate glyph profiles")
+
+    def fail_legacy(*_args, **_kwargs):
+        raise AssertionError("legacy per-cell choice/color pass must be skipped")
+
+    monkeypatch.setattr(VideoFrameAnalyzer, "_choose_character", fail_legacy)
+    monkeypatch.setattr(VideoFrameAnalyzer, "_solve_colors", fail_legacy)
+    source = FakeSource([0.0])
+    source.frames = [VideoFrame(image, 0.0, 0)]
+    renderer = AtlasRenderer()
+    clock = FakeClock()
+    playback = VideoPlayback(
+        source,
+        renderer,
+        output_width=1,
+        char_aspect_ratio=.5,
+        glyph_profiles={"L": GlyphProfile("L", .5, 0.0, .2)},
+        glyph_atlas=atlas,
+        clock=clock,
+        sleeper=clock.sleep,
+        convert_frame=lambda _image, **_kwargs: [
+            [converter.RenderedCell(" ", 0, 0, 0)]
+        ],
+        temporal_stability=False,
+        directional_rendering=True,
+    )
+    assert playback.analyzer.glyph_profiles == {}
+    assert playback.analyzer._directional_profiles == ()
+    stats = playback.run()
+    assert stats.frames_rendered == 1
+    assert renderer.profile_calibrations == 0
+    assert renderer.frames[0].cells[0][0].character == "L"
+
+
+def test_playback_without_glyph_atlas_keeps_calibrated_profile_path(monkeypatch) -> None:
+    profiles = {".": GlyphProfile(".", .2, 0.0, 0.0)}
+    calls = {"choose": 0, "color": 0}
+
+    class LegacyRenderer(FakeRenderer):
+        def __init__(self) -> None:
+            super().__init__()
+            self.profile_calibrations = 0
+
+        def calibrate_video_glyph_profiles(self):
+            self.profile_calibrations += 1
+            return profiles
+
+    original_choose = VideoFrameAnalyzer._choose_character
+    original_colors = VideoFrameAnalyzer._solve_colors
+
+    def spy_choose(self, *args, **kwargs):
+        calls["choose"] += 1
+        return original_choose(self, *args, **kwargs)
+
+    def spy_colors(self, *args, **kwargs):
+        calls["color"] += 1
+        return original_colors(self, *args, **kwargs)
+
+    monkeypatch.setattr(VideoFrameAnalyzer, "_choose_character", spy_choose)
+    monkeypatch.setattr(VideoFrameAnalyzer, "_solve_colors", spy_colors)
+    clock, source, renderer = FakeClock(), FakeSource([0.0]), LegacyRenderer()
+    playback = VideoPlayback(
+        source,
+        renderer,
+        output_width=1,
+        char_aspect_ratio=.5,
+        clock=clock,
+        sleeper=clock.sleep,
+        convert_frame=_cell_frame,
+        temporal_stability=False,
+        directional_rendering=True,
+    )
+    assert playback.analyzer.glyph_profiles == profiles
+    stats = playback.run()
+    assert stats.frames_rendered == 1
+    assert renderer.profile_calibrations == 1
+    assert calls == {"choose": 1, "color": 1}
+
+
+def test_restart_clears_ai_signature_stale_and_guidance_state() -> None:
+    clock, source, renderer = FakeClock(), FakeSource([0.0, 0.1]), FakeRenderer()
+    playback = VideoPlayback(
+        source, renderer, output_width=4, clock=clock, sleeper=clock.sleep,
+        convert_frame=_cell_frame, temporal_stability=False,
+    )
+    playback.analyzer.set_guidance_grid(GuidanceGrid(
+        importance=((1.0,) * 4,),
+        detail=((1.0,) * 4,),
+        glyph_family=(("texture",) * 4,),
+    ))
+    playback._ai_signatures = {1: b"old-signature"}
+    playback._ai_last_signature = b"old-signature"
+    playback._ai_last_submit = 12.5
+    playback._ai_result_stale = True
+    next(playback.source)
+    playback.restart()
+    assert playback.source._index == 0
+    assert playback.analyzer._guidance_grid is None
+    assert playback._ai_signatures == {}
+    assert playback._ai_last_signature is None
+    assert playback._ai_last_submit == -float("inf")
+    assert playback._ai_result_stale is False
 
 
 def test_wallpaper_glyph_atlas_is_used_by_video_analyzer_without_animation() -> None:
@@ -476,7 +689,64 @@ def test_ai_guidance_falls_back_when_existing_flow_backend_is_unavailable(capsys
     assert "continuing with the normal video renderer" in capsys.readouterr().err
 
 
+def test_restart_requests_fresh_ai_guidance_for_first_frame() -> None:
+    from ai_guidance import GuidanceResult
+
+    guidance = parse_guidance({"regions": []}, (16, 8))
+
+    class Worker:
+        def __init__(self):
+            self.submissions = 0
+            self.result = None
+            self.closed = False
+
+        @property
+        def busy(self):
+            return False
+
+        def submit(self, image, frame_index):
+            self.submissions += 1
+            self.result = GuidanceResult(self.submissions, frame_index, guidance, 1.0)
+            return self.submissions
+
+        def take_latest(self):
+            result, self.result = self.result, None
+            return result
+
+        def close(self):
+            self.closed = True
+
+    class RestartRenderer(FakeRenderer):
+        def __init__(self):
+            super().__init__()
+            self.restart_commands = ["restart"]
+
+        def consume_control_commands(self):
+            if self.restart_commands:
+                return [self.restart_commands.pop(0)]
+            return []
+
+    worker = Worker()
+    clock, source = FakeClock(), FakeSource([0, .1, .2])
+    source.frames = [
+        VideoFrame(Image.new("RGB", (16, 8), (80, 100, 120)), timestamp, index)
+        for index, timestamp in enumerate((0, .1, .2))
+    ]
+    playback = VideoPlayback(
+        source, renderer=RestartRenderer(), output_width=1, char_aspect_ratio=.5,
+        clock=clock, sleeper=clock.sleep, convert_frame=_cell_frame,
+        guidance_worker=worker, temporal_stability=False, directional_rendering=False,
+    )
+    # Force a deterministic flow backend so AI guidance is considered enabled.
+    playback.ai_guidance_enabled = True
+    playback.run(max_frames=1)
+    assert worker.submissions >= 2
+    assert worker.closed
+
+
 def test_async_ai_guidance_arrives_without_blocking_video_clock() -> None:
+    pytest.importorskip("cv2")
+    pytest.importorskip("numpy")
     from ai_guidance import GuidanceResult
 
     guidance = parse_guidance({"regions": [{

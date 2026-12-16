@@ -25,6 +25,15 @@ class CachedPlaybackStats:
     dropped_frames: int
 
 
+def _is_finite_number(value: object) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 class CachedVideoPlayback:
     """Decode cached rasters incrementally and present them on the wallpaper."""
 
@@ -41,13 +50,45 @@ class CachedVideoPlayback:
         duration: float | None = None,
         frame_rate: float | None = None,
     ) -> None:
-        if not math.isfinite(speed) or speed <= 0:
+        if not _is_finite_number(speed) or speed <= 0:
             raise ValueError("Playback speed must be finite and greater than zero.")
-        if not isinstance(max_catch_up_frames, int) or max_catch_up_frames < 1:
+        if (
+            not isinstance(max_catch_up_frames, int)
+            or isinstance(max_catch_up_frames, bool)
+            or max_catch_up_frames < 1
+        ):
             raise ValueError("Catch-up limit must be a positive integer.")
+
+        def _validate_explicit(value, name: str) -> float | None:
+            if value is None:
+                return None
+            if not _is_finite_number(value) or value <= 0:
+                raise ValueError(f"{name} must be finite and greater than zero.")
+            return float(value)
+
+        explicit_duration = _validate_explicit(duration, "Playback duration")
+        explicit_frame_rate = _validate_explicit(frame_rate, "Frame rate")
+        source_metadata = getattr(source, "metadata", None)
+        source_duration = getattr(source_metadata, "duration", None)
+        source_frame_rate = getattr(source_metadata, "frame_rate", None)
+        # Unknown/missing duration is represented by 0.0 and derived from
+        # timestamps on first loop; explicit values must be finite and positive.
+        if explicit_duration is not None:
+            loop_duration = explicit_duration
+        elif _is_finite_number(source_duration) and source_duration > 0:
+            loop_duration = float(source_duration)
+        else:
+            loop_duration = 0.0
+        if explicit_frame_rate is not None:
+            resolved_frame_rate = explicit_frame_rate
+        elif _is_finite_number(source_frame_rate) and source_frame_rate > 0:
+            resolved_frame_rate = float(source_frame_rate)
+        else:
+            resolved_frame_rate = 30.0
+
         self.source = source
         self.renderer = renderer
-        self.speed = speed
+        self.speed = float(speed)
         self.loop = loop
         self.max_catch_up_frames = max_catch_up_frames
         self._clock = clock
@@ -58,8 +99,8 @@ class CachedVideoPlayback:
         self._first_timestamp: float | None = None
         self._last_timestamp: float | None = None
         self._loop_offset = 0.0
-        self._loop_duration = duration or source.metadata.duration or 0.0
-        self._frame_rate = frame_rate or source.metadata.frame_rate or 30.0
+        self._loop_duration = loop_duration
+        self._frame_rate = resolved_frame_rate
         self._decode_times: deque[float] = deque(maxlen=120)
         self._display_times: deque[float] = deque(maxlen=120)
         self._latencies: deque[float] = deque(maxlen=120)

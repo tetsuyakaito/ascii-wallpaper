@@ -67,39 +67,48 @@ class VideoSource:
 
     def _open(self) -> None:
         container = self._av.open(str(self.path), mode="r")
-        streams = container.streams.video
-        if not streams:
-            container.close()
-            raise VideoSourceError(f"No video stream found in {self.path}.")
-        stream = streams[0]
-        context = stream.codec_context
-        width, height = int(context.width or 0), int(context.height or 0)
-        if width < 1 or height < 1:
-            container.close()
-            raise VideoSourceError(f"Video stream has invalid dimensions: {width}x{height}.")
-
-        rate = stream.average_rate or stream.base_rate or stream.guessed_rate
-        frame_rate = float(rate) if rate is not None and float(rate) > 0 else None
-        if stream.duration is not None and stream.time_base is not None:
-            duration = float(stream.duration * stream.time_base)
-        elif container.duration is not None:
-            duration = float(container.duration / self._av.time_base)
-        else:
-            duration = None
-        start_time = (
-            float(stream.start_time * stream.time_base)
-            if stream.start_time is not None and stream.time_base is not None
-            else 0.0
-        )
         self._container = container
-        self._stream = stream
-        self._decoder = iter(container.decode(stream))
-        self._index = 0
-        self.metadata = VideoMetadata(
-            width, height, frame_rate, duration, start_time,
-            getattr(context, "name", None),
-        )
-        self._closed = False
+        try:
+            streams = container.streams.video
+            if not streams:
+                raise VideoSourceError(f"No video stream found in {self.path}.")
+            stream = streams[0]
+            self._stream = stream
+            context = stream.codec_context
+            width, height = int(context.width or 0), int(context.height or 0)
+            if width < 1 or height < 1:
+                raise VideoSourceError(
+                    f"Video stream has invalid dimensions: {width}x{height}."
+                )
+
+            rate = stream.average_rate or stream.base_rate or stream.guessed_rate
+            frame_rate = float(rate) if rate is not None and float(rate) > 0 else None
+            if stream.duration is not None and stream.time_base is not None:
+                duration = float(stream.duration * stream.time_base)
+            elif container.duration is not None:
+                duration = float(container.duration / self._av.time_base)
+            else:
+                duration = None
+            start_time = (
+                float(stream.start_time * stream.time_base)
+                if stream.start_time is not None and stream.time_base is not None
+                else 0.0
+            )
+            self._decoder = iter(container.decode(stream))
+            self._index = 0
+            self.metadata = VideoMetadata(
+                width, height, frame_rate, duration, start_time,
+                getattr(context, "name", None),
+            )
+            self._closed = False
+        except Exception:
+            # A failure part-way through opening must not leak the container
+            # or stream references assigned above.
+            try:
+                self._close_resources()
+            except Exception:
+                pass
+            raise
 
     def __iter__(self) -> VideoSource:
         return self
@@ -140,14 +149,26 @@ class VideoSource:
         self._index += 1
         return frame
 
+    def _close_resources(self) -> None:
+        stream = self._stream
+        self._decoder = None
+        self._stream = None
+        if stream is not None:
+            close_stream = getattr(stream, "close", None)
+            if callable(close_stream):
+                try:
+                    close_stream()
+                except Exception:
+                    pass
+        container = self._container
+        self._container = None
+        if container is not None:
+            container.close()
+
     def restart(self) -> None:
         """Reopen the container and reset decoding to the first frame."""
-        if self._container is not None:
-            self._container.close()
-        self._container = None
-        self._stream = None
-        self._decoder = None
         self._closed = True
+        self._close_resources()
         try:
             self._open()
         except Exception as error:
@@ -157,14 +178,8 @@ class VideoSource:
             raise VideoSourceError(f"Could not restart video {self.path}: {error}") from error
 
     def close(self) -> None:
-        if self._closed:
-            return
         self._closed = True
-        self._decoder = None
-        self._stream = None
-        if self._container is not None:
-            self._container.close()
-            self._container = None
+        self._close_resources()
 
     def __enter__(self) -> VideoSource:
         return self

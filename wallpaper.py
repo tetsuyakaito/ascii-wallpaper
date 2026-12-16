@@ -11,6 +11,7 @@ keyboard focus, so Escape remains available to the foreground application.
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from pathlib import Path
 import signal
@@ -19,7 +20,9 @@ import sys
 import converter
 from ai_guidance import DEFAULT_GEMINI_MODEL, GuidedImageFrameSource, make_guidance_worker
 from animation import AnimationEngine
-from preview import _animation_engine
+from cli_utils import VIDEO_SUFFIXES, parse_rgb as preview_rgb
+from glyph_matching import PRINTABLE_ASCII
+from preview import build_animation_engine
 from renderer import RealtimePreview, RendererConfig, rgb_to_xterm256
 from wallpaper_display import WallpaperDisplayError, WallpaperRenderer
 from wallpaper_quality import calculate_wallpaper_grid
@@ -27,15 +30,11 @@ from video_cache import (
     PRE_RENDER_RESOLUTION,
     PreRenderedVideoCache,
     VideoCacheError,
+    VideoEncoderUnavailableError,
     build_pre_rendered_video,
     make_render_settings,
     repack_legacy_cache,
 )
-
-
-VIDEO_SUFFIXES = {
-    ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".mpeg", ".mpg",
-}
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -84,16 +83,18 @@ def make_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def preview_rgb(value: str) -> tuple[int, int, int]:
-    try:
-        channels = tuple(int(channel.strip()) for channel in value.split(","))
-    except ValueError:
-        raise argparse.ArgumentTypeError(
-            "background must be three comma-separated integers"
-        ) from None
-    if len(channels) != 3 or any(channel < 0 or channel > 255 for channel in channels):
-        raise argparse.ArgumentTypeError("background channels must be between 0 and 255")
-    return channels  # type: ignore[return-value]
+def _coverage_for_charset(glyph_atlas, charset: str) -> dict[str, float] | None:
+    """Return atlas coverage only when it covers every required charset glyph.
+
+    A font atlas omits unsupported or duplicate glyphs. Passing its partial
+    coverage map to a converter/analyzer that expects ``charset`` would raise
+    "Glyph coverage is missing character ...", so fall back to the existing
+    uncalibrated brightness ordering when any required glyph is absent.
+    """
+    coverage = glyph_atlas.coverage
+    if charset and all(character in coverage for character in charset):
+        return coverage
+    return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -153,25 +154,35 @@ def main(argv: list[str] | None = None) -> int:
                 nonlocal cache_build_active
                 cache_build_active = active
 
-            stats = _run_cached_video(args, renderer, set_cache_build_active)
-            print(
-                f"Wallpaper ended after {stats.frames_rendered} frames: "
-                f"{stats.actual_fps:.1f} FPS, {stats.dropped_frames} dropped frames."
-            )
-            return 130 if stop_requested else 0
+            try:
+                stats = _run_cached_video(args, renderer, set_cache_build_active)
+            except VideoEncoderUnavailableError as error:
+                print(
+                    f"{error} Falling back to live video playback.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            else:
+                print(
+                    f"Wallpaper ended after {stats.frames_rendered} frames: "
+                    f"{stats.actual_fps:.1f} FPS, {stats.dropped_frames} dropped frames."
+                )
+                return 130 if stop_requested else 0
 
         glyph_atlas = renderer.calibrate_glyph_atlas()
-        glyph_coverage = glyph_atlas.coverage
+        # One atlas can omit unsupported/duplicate glyphs. The image path uses
+        # the atlas's own charset; live/guided video conversion expects the
+        # converter palette, so only pass coverage when every glyph is present.
+        image_glyph_coverage = _coverage_for_charset(glyph_atlas, glyph_atlas.charset)
+        video_glyph_coverage = _coverage_for_charset(
+            glyph_atlas, converter.DEFAULT_CHARSET
+        )
         print(
             f"Font-calibrated ASCII atlas: {len(glyph_atlas.entries)} glyphs; "
             f"cell {glyph_atlas.cell_size[0]}×{glyph_atlas.cell_size[1]} px.",
             flush=True,
         )
         guidance_worker = make_guidance_worker(disabled=args.no_ai_guidance)
-        glyph_profiles = (
-            renderer.calibrate_video_glyph_profiles()
-            if guidance_worker is not None else None
-        )
         if guidance_worker is not None:
             print(
                 "Gemini scene guidance is enabled; sampled image/video frames "
@@ -197,11 +208,11 @@ def main(argv: list[str] | None = None) -> int:
                     renderer,
                     output_width=output_width,
                     char_aspect_ratio=aspect,
-                    glyph_coverage=glyph_coverage,
+                    glyph_coverage=video_glyph_coverage,
                     speed=args.speed,
                     loop=args.loop,
                     color_reconstruction=False,
-                    glyph_profiles=glyph_profiles,
+                    glyph_profiles=None,
                     guidance_worker=guidance_worker,
                     glyph_atlas=glyph_atlas,
                     background_color=args.background,
@@ -218,11 +229,11 @@ def main(argv: list[str] | None = None) -> int:
                 width_override=args.width,
             )
             print(f"ASCII grid: {output_width}×{output_height} cells.", flush=True)
-            engine: AnimationEngine = _animation_engine(
+            engine: AnimationEngine = build_animation_engine(
                 args.source,
                 output_width,
                 char_aspect_ratio=aspect,
-                glyph_coverage=glyph_coverage,
+                glyph_coverage=image_glyph_coverage,
                 charset=glyph_atlas.charset,
                 glyph_atlas=glyph_atlas,
                 source_image=source_image,
@@ -240,9 +251,10 @@ def main(argv: list[str] | None = None) -> int:
                     guidance_worker,
                     output_width=output_width,
                     char_aspect_ratio=aspect,
-                    glyph_coverage=glyph_coverage,
-                    glyph_profiles=glyph_profiles or {},
+                    glyph_coverage=image_glyph_coverage,
+                    glyph_profiles={},
                 )
+            del source_image
             stats = RealtimePreview(frame_source, renderer, target_fps=args.fps).run()
             if guidance_worker is not None and frame_source.last_error:
                 print(
@@ -285,6 +297,20 @@ def _run_cached_video(
         source_width, source_height = source_size
         source_duration = source.metadata.duration
         source_frame_rate = source.metadata.frame_rate
+    if (
+        not isinstance(source_duration, (int, float))
+        or isinstance(source_duration, bool)
+        or not math.isfinite(source_duration)
+        or source_duration <= 0
+    ):
+        source_duration = None
+    if (
+        not isinstance(source_frame_rate, (int, float))
+        or isinstance(source_frame_rate, bool)
+        or not math.isfinite(source_frame_rate)
+        or source_frame_rate <= 0
+    ):
+        source_frame_rate = None
     grid = calculate_wallpaper_grid(
         source_size,
         PRE_RENDER_RESOLUTION,
@@ -299,7 +325,7 @@ def _run_cached_video(
         font_size=renderer.config.font_size,
         antialias=renderer.config.antialias,
         cell_size=renderer.cell_metrics,
-        charset="".join(chr(codepoint) for codepoint in range(32, 127)),
+        charset=PRINTABLE_ASCII,
         color_mode=args.color_mode,
         background_color=args.background,
         monochrome_color=renderer.config.monochrome_color,
@@ -317,6 +343,8 @@ def _run_cached_video(
                 entry, repack_stats, was_cache_hit = repack_legacy_cache(
                     cache, identity, legacy_entry
                 )
+            except VideoEncoderUnavailableError:
+                raise
             except VideoCacheError as error:
                 print(
                     f"Could not losslessly repack the previous raster cache ({error}); "
@@ -411,7 +439,11 @@ def _run_cached_video(
             flush=True,
         )
 
-    cached_source = VideoSource(entry.video_path)
+    open_cached_source = getattr(cache, "open_cached_source", None)
+    if open_cached_source is not None:
+        cached_source = open_cached_source(identity, entry)
+    else:
+        cached_source = VideoSource(entry.video_path)
     return CachedVideoPlayback(
         cached_source,
         renderer,
@@ -436,7 +468,7 @@ def _cache_ai_enabled(args: argparse.Namespace) -> bool:
 def _cache_ai_model(args: argparse.Namespace) -> str | None:
     if not _cache_ai_enabled(args):
         return None
-    return os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+    return os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
 
 
 if __name__ == "__main__":

@@ -37,20 +37,6 @@ def select_wallpaper_backend(
     )
 
 
-def cover_geometry(
-    image_size: tuple[int, int], viewport_size: tuple[int, int]
-) -> tuple[float, float, float]:
-    """Return centered scale and offsets that fill a viewport without distortion."""
-    if any(not isinstance(value, int) or value < 1 for value in (*image_size, *viewport_size)):
-        raise ValueError("Image and viewport dimensions must be positive integers.")
-    image_width, image_height = image_size
-    viewport_width, viewport_height = viewport_size
-    scale = max(viewport_width / image_width, viewport_height / image_height)
-    offset_x = (viewport_width - image_width * scale) / 2
-    offset_y = (viewport_height - image_height * scale) / 2
-    return scale, offset_x, offset_y
-
-
 def contain_geometry(
     image_size: tuple[int, int], viewport_size: tuple[int, int]
 ) -> tuple[float, float, float]:
@@ -123,6 +109,9 @@ class WallpaperRenderer:
         self._closed = False
         self._running = True
         self._pixbuf = None
+        self._window = None
+        self._drawing_area = None
+        self._renderer = None
         session = os.environ.get("XDG_SESSION_TYPE")
         if not session and os.environ.get("WAYLAND_DISPLAY"):
             session = "wayland"
@@ -149,75 +138,79 @@ class WallpaperRenderer:
         resolution = (max(1, geometry.width), max(1, geometry.height))
 
         self._window = self._Gtk.Window()
-        self._window.set_title("ASCII Wallpaper")
-        self._window.set_decorated(False)
-        self._window.set_resizable(False)
-        self._window.set_accept_focus(False)
-        self._window.set_focus_on_map(False)
-        self._window.set_skip_taskbar_hint(True)
-        self._window.set_skip_pager_hint(True)
-        self._window.connect("destroy", self._on_destroy)
-
-        self._drawing_area = self._Gtk.DrawingArea()
-        self._drawing_area.set_size_request(*resolution)
-        self._drawing_area.connect("draw", self._draw)
-        self._drawing_area.connect("size-allocate", self._on_size_allocate)
-        self._window.add(self._drawing_area)
-
-        if self.backend == "wayland-layer-shell":
-            shell = self._GtkLayerShell
-            shell.init_for_window(self._window)
-            shell.set_namespace(self._window, "ascii-wallpaper")
-            shell.set_monitor(self._window, monitor)
-            # Use the bottom layer so the wallpaper remains above compositor
-            # wallpaper/backdrop surfaces while still staying below apps.
-            shell.set_layer(self._window, shell.Layer.BOTTOM)
-            shell.set_keyboard_interactivity(self._window, shell.KeyboardMode.NONE)
-            shell.set_exclusive_zone(self._window, -1)
-            for edge in (shell.Edge.TOP, shell.Edge.RIGHT, shell.Edge.BOTTOM, shell.Edge.LEFT):
-                shell.set_anchor(self._window, edge, True)
-        else:
-            self._window.set_type_hint(self._Gdk.WindowTypeHint.DESKTOP)
-            self._window.set_keep_below(True)
-            self._window.stick()
-            self._window.move(geometry.x, geometry.y)
-            self._window.set_default_size(*resolution)
-
-        self._window.show_all()
-        self._drain_gtk_events()
-        self._make_input_transparent()
-
-        previous_drivers = {
-            name: os.environ.get(name)
-            for name in ("SDL_VIDEODRIVER", "SDL_AUDIODRIVER")
-        }
-        os.environ["SDL_VIDEODRIVER"] = "dummy"
-        os.environ["SDL_AUDIODRIVER"] = "dummy"
         try:
-            self._renderer = PygameRenderer(
-                RendererConfig(
-                    resolution=resolution,
-                    font_size=self.config.font_size,
-                    font_path=self.config.font_path,
-                    background_color=self.config.background_color,
-                    monochrome_color=self.config.monochrome_color,
-                    color_mode=self.config.color_mode,
-                    antialias=self.config.antialias,
-                    show_fps=self.config.show_fps,
-                    max_glyph_cache_entries=self.config.max_glyph_cache_entries,
-                )
-            )
-        except Exception:
-            self._window.destroy()
-            raise
-        finally:
-            for name, previous_driver in previous_drivers.items():
-                if previous_driver is None:
-                    os.environ.pop(name, None)
-                else:
-                    os.environ[name] = previous_driver
+            self._window.set_title("ASCII Wallpaper")
+            self._window.set_decorated(False)
+            self._window.set_resizable(False)
+            self._window.set_accept_focus(False)
+            self._window.set_focus_on_map(False)
+            self._window.set_skip_taskbar_hint(True)
+            self._window.set_skip_pager_hint(True)
+            self._window.connect("destroy", self._on_destroy)
 
-        self._window_size = resolution
+            self._drawing_area = self._Gtk.DrawingArea()
+            self._drawing_area.set_size_request(*resolution)
+            self._drawing_area.connect("draw", self._draw)
+            self._drawing_area.connect("size-allocate", self._on_size_allocate)
+            self._window.add(self._drawing_area)
+
+            if self.backend == "wayland-layer-shell":
+                shell = self._GtkLayerShell
+                shell.init_for_window(self._window)
+                shell.set_namespace(self._window, "ascii-wallpaper")
+                shell.set_monitor(self._window, monitor)
+                # Use the bottom layer so the wallpaper remains above compositor
+                # wallpaper/backdrop surfaces while still staying below apps.
+                shell.set_layer(self._window, shell.Layer.BOTTOM)
+                shell.set_keyboard_interactivity(self._window, shell.KeyboardMode.NONE)
+                shell.set_exclusive_zone(self._window, -1)
+                for edge in (shell.Edge.TOP, shell.Edge.RIGHT, shell.Edge.BOTTOM, shell.Edge.LEFT):
+                    shell.set_anchor(self._window, edge, True)
+            else:
+                self._window.set_type_hint(self._Gdk.WindowTypeHint.DESKTOP)
+                self._window.set_keep_below(True)
+                self._window.stick()
+                self._window.move(geometry.x, geometry.y)
+                self._window.set_default_size(*resolution)
+
+            self._window.show_all()
+            self._drain_gtk_events()
+            self._make_input_transparent()
+
+            previous_drivers = {
+                name: os.environ.get(name)
+                for name in ("SDL_VIDEODRIVER", "SDL_AUDIODRIVER")
+            }
+            os.environ["SDL_VIDEODRIVER"] = "dummy"
+            os.environ["SDL_AUDIODRIVER"] = "dummy"
+            try:
+                self._renderer = PygameRenderer(
+                    RendererConfig(
+                        resolution=resolution,
+                        font_size=self.config.font_size,
+                        font_path=self.config.font_path,
+                        background_color=self.config.background_color,
+                        monochrome_color=self.config.monochrome_color,
+                        color_mode=self.config.color_mode,
+                        antialias=self.config.antialias,
+                        show_fps=self.config.show_fps,
+                        max_glyph_cache_entries=self.config.max_glyph_cache_entries,
+                    )
+                )
+            finally:
+                for name, previous_driver in previous_drivers.items():
+                    if previous_driver is None:
+                        os.environ.pop(name, None)
+                    else:
+                        os.environ[name] = previous_driver
+
+            self._window_size = resolution
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
 
     @property
     def window_size(self) -> tuple[int, int]:
@@ -241,16 +234,29 @@ class WallpaperRenderer:
         return self._renderer.calibrate_video_glyph_profiles()
 
     def resize_window(self, size: tuple[int, int]) -> None:
-        """Resize the offscreen surface after the compositor changes output size."""
+        """Resize the logical output size, compositor surface, and offscreen renderer."""
         if self._closed:
             return
         if (
             not isinstance(size, tuple)
             or len(size) != 2
-            or any(not isinstance(value, int) or value < 1 for value in size)
+            or any(
+                not isinstance(value, int) or isinstance(value, bool) or value < 1
+                for value in size
+            )
         ):
             raise ValueError("Window size must contain two positive dimensions.")
         self._window_size = tuple(size)
+        drawing_area = getattr(self, "_drawing_area", None)
+        if drawing_area is not None and hasattr(drawing_area, "set_size_request"):
+            drawing_area.set_size_request(*self._window_size)
+        window = getattr(self, "_window", None)
+        if window is not None and hasattr(window, "resize"):
+            window.resize(*self._window_size)
+        renderer = getattr(self, "_renderer", None)
+        resize_renderer = getattr(renderer, "resize_window", None)
+        if callable(resize_renderer):
+            resize_renderer(self._window_size)
 
     def process_events(self) -> bool:
         """Dispatch GTK events; the background surface does not take focus."""
@@ -321,13 +327,10 @@ class WallpaperRenderer:
                 max(1, round(grid_width * scale)),
                 max(1, round(grid_height * scale)),
             )
-            if self._renderer.window_size != content_size:
+            renderer_size = getattr(self._renderer, "window_size", None)
+            if renderer_size is not None and renderer_size != content_size:
                 self._renderer.resize_window(content_size)
-        self._renderer.render_frame(frame, performance)
-        width, height = self._renderer._screen.get_size()
-        pixels = self._renderer._pygame.image.tostring(
-            self._renderer._screen, "RGB"
-        )
+        pixels, width, height = self._renderer.render_frame_rgb(frame, performance)
         self._set_rgb_pixels(pixels, width, height)
 
     def rasterize_frame(self, frame, resolution: tuple[int, int]):
@@ -346,8 +349,22 @@ class WallpaperRenderer:
         self._set_rgb_pixels(image.tobytes(), width, height)
 
     def _set_rgb_pixels(self, pixels: bytes, width: int, height: int) -> None:
+        if (
+            not isinstance(width, int)
+            or isinstance(width, bool)
+            or width < 1
+            or not isinstance(height, int)
+            or isinstance(height, bool)
+            or height < 1
+        ):
+            raise ValueError("RGB frame dimensions must be positive integers.")
+        if not isinstance(pixels, (bytes, bytearray, memoryview)):
+            raise TypeError("RGB frame pixels must be a bytes-like object.")
+        pixel_bytes = bytes(pixels)
+        if len(pixel_bytes) != width * height * 3:
+            raise ValueError("RGB frame pixel data does not match its dimensions.")
         self._pixbuf = self._GdkPixbuf.Pixbuf.new_from_bytes(
-            self._GLib.Bytes.new(pixels),
+            self._GLib.Bytes.new(pixel_bytes),
             self._GdkPixbuf.Colorspace.RGB,
             False,
             8,
@@ -359,13 +376,32 @@ class WallpaperRenderer:
         self._drain_gtk_events()
 
     def close(self) -> None:
-        if self._closed:
+        if getattr(self, "_closed", False):
             return
         self._closed = True
+        self._pixbuf = None
         renderer = getattr(self, "_renderer", None)
-        if renderer is not None:
-            renderer.close()
-        if getattr(self, "_window", None) is not None:
-            self._window.destroy()
-        self._drain_gtk_events()
+        window = getattr(self, "_window", None)
+        try:
+            if renderer is not None:
+                renderer.close()
+        finally:
+            try:
+                if window is not None:
+                    window.destroy()
+            except Exception:
+                pass
+            self._pixbuf = None
+            drain = getattr(self, "_drain_gtk_events", None)
+            if drain is not None:
+                try:
+                    drain()
+                except Exception:
+                    pass
+
+    def __enter__(self) -> WallpaperRenderer:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
+        self.close()
 

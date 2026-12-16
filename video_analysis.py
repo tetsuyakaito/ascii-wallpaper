@@ -322,6 +322,13 @@ class VideoFrameAnalyzer:
             raise ValueError("Guidance grid width must match the analyzer output width.")
         self._guidance_grid = grid
 
+    def _current_guidance_grid(self, width: int, height: int) -> GuidanceGrid | None:
+        """Return the active guidance map only when it matches the cell grid."""
+        guidance = self._guidance_grid
+        if guidance is not None and (guidance.width != width or guidance.height != height):
+            return None
+        return guidance
+
     def _flow_warp(self, current_gray: Image.Image, width: int, height: int):
         self.optical_flow_ms = 0.0
         self._last_flow = None
@@ -503,18 +510,18 @@ class VideoFrameAnalyzer:
         directions = None
         current_gray = None
         warped = None
+        guidance: GuidanceGrid | None = None
         if not self.directional_rendering:
             self.analysis_ms = 0.0
             self.optical_flow_ms = 0.0
             output = cells
+            guidance = self._current_guidance_grid(width, height)
         else:
             started = time.perf_counter()
             directions, current_gray = analyze_directions(image, width, height)
             self.analysis_ms = (time.perf_counter() - started) * 1000
             warped = self._flow_warp(current_gray, width, height)
-            guidance = self._guidance_grid
-            if guidance is not None and (guidance.width != width or guidance.height != height):
-                guidance = None
+            guidance = self._current_guidance_grid(width, height)
             started = time.perf_counter()
             if direct_atlas_match:
                 output = cells
@@ -557,6 +564,7 @@ class VideoFrameAnalyzer:
                 directions=directions,
                 preferred_characters=preferred,
                 prior_characters=warped,
+                guidance_grid=guidance,
                 timing=matching_timing,
             )
             matching_total_ms = max(

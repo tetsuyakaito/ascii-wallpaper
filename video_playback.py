@@ -99,7 +99,12 @@ class VideoPlayback:
         self._clock = clock
         self._sleeper = sleeper
         self._convert_frame = convert_frame
-        if glyph_profiles is None:
+        if glyph_atlas is not None:
+            # The calibrated glyph atlas owns final glyph selection and color
+            # fitting. Directional profiles would force the legacy per-cell
+            # choose/color pass and disable the direct-atlas matcher path.
+            glyph_profiles = None
+        elif glyph_profiles is None:
             calibrate = getattr(renderer, "calibrate_video_glyph_profiles", None)
             glyph_profiles = calibrate() if calibrate is not None else None
         if glyph_coverage is None and glyph_profiles:
@@ -177,6 +182,10 @@ class VideoPlayback:
     def restart(self) -> None:
         self.source.restart()
         self.analyzer.reset()
+        self._ai_signatures.clear()
+        self._ai_last_signature = None
+        self._ai_last_submit = -float("inf")
+        self._ai_result_stale = False
         self._origin = self._clock()
         self._first_timestamp = None
         self._loop_offset = 0.0
@@ -326,6 +335,9 @@ class VideoPlayback:
                     pending = self._next_frame()
                     if pending is None:
                         break
+                    # Restart clears the old AI scene signature; request fresh
+                    # guidance for the restarted first frame.
+                    self._submit_guidance(pending.image, pending.index, force=True)
                     continue
                 if self.paused:
                     self._sleeper(0.01)

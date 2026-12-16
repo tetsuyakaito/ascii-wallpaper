@@ -16,10 +16,17 @@ from typing import Any, Callable, Sequence
 from PIL import Image
 
 import converter
+from scene_guidance import GuidanceGrid
 
 
 PRINTABLE_ASCII = "".join(chr(codepoint) for codepoint in range(32, 127))
 _LUMA_WEIGHTS = (0.299, 0.587, 0.114)
+# Bumped whenever matcher output changes so pre-rendered caches cannot reuse
+# pixels produced by an older scoring model.
+MATCHER_ALGORITHM_VERSION = "font-atlas-pixel-and-direction-v2"
+_DETAIL_GUIDANCE_WEIGHT = 0.03
+_FAMILY_GUIDANCE_WEIGHT = 0.05
+_GUIDANCE_FAMILIES = ("directional", "texture", "edge", "simple", "tonal")
 
 
 @dataclass(frozen=True, slots=True)
@@ -163,6 +170,50 @@ def calibrate_glyph_atlas(
     return GlyphAtlas(tuple(entries), cell_size, str(font_path), font_size, antialias)
 
 
+def _guidance_weight(detail: Any, importance: Any) -> float:
+    """Return a bounded blend weight from per-cell guidance priorities."""
+    def clamp(value: Any) -> float:
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(number):
+            return 0.0
+        return min(1.0, max(0.0, number))
+
+    return clamp(detail) * (0.5 + 0.5 * clamp(importance))
+
+
+def _glyph_complexity(coverage: float, coherence: float, texture: float) -> float:
+    return min(1.0, max(0.0, 0.3 * coverage + 0.35 * coherence + 0.35 * texture))
+
+
+def _detail_penalty(coverage: float, coherence: float, texture: float) -> float:
+    """High-detail regions penalise sparse, low-structure glyphs."""
+    return 1.0 - _glyph_complexity(coverage, coherence, texture)
+
+
+def _family_penalty(
+    family: str,
+    coverage: float,
+    coherence: float,
+    texture: float,
+) -> float:
+    """Lower is better for the requested glyph family; 0 means no bias."""
+    if family == "directional":
+        return 1.0 - coherence
+    if family == "texture":
+        return 1.0 - texture
+    if family == "edge":
+        return 1.0 - max(coherence, texture)
+    if family == "simple":
+        return 0.5 * texture + 0.5 * coherence
+    if family == "tonal":
+        coverage_error = min(1.0, abs(coverage - 0.4) / 0.4)
+        return 0.5 * texture + 0.25 * coherence + 0.25 * coverage_error
+    return 0.0
+
+
 def match_image_cells(
     image: Image.Image,
     cells: Sequence[Sequence[converter.RenderedCell]],
@@ -175,6 +226,7 @@ def match_image_cells(
     directions: Sequence[Sequence[Any]] | None = None,
     preferred_characters: Sequence[Sequence[str]] | None = None,
     prior_characters: Sequence[Sequence[str | None]] | None = None,
+    guidance_grid: GuidanceGrid | None = None,
     diversity_tolerance: float = 0.0005,
     temporal_tolerance: float = 0.003,
     timing: dict[str, float] | None = None,
@@ -219,6 +271,16 @@ def match_image_cells(
     for name, grid in (("direction", directions), ("preferred glyph", preferred_characters), ("prior glyph", prior_characters)):
         if grid is not None and (len(grid) != height or any(len(row) != width for row in grid)):
             raise ValueError(f"{name.title()} grid dimensions must match the cell grid.")
+    if guidance_grid is not None:
+        for name, grid in (
+            ("importance", guidance_grid.importance),
+            ("detail", guidance_grid.detail),
+            ("glyph family", guidance_grid.glyph_family),
+        ):
+            if len(grid) != height or any(len(row) != width for row in grid):
+                raise ValueError(
+                    f"Guidance {name} grid dimensions must match the cell grid."
+                )
 
     cell_width, cell_height = atlas.cell_size
     target = image.convert("RGB").resize(
@@ -231,7 +293,7 @@ def match_image_cells(
         result = _match_without_numpy(
             target, cells, atlas, background_color, color_mode, monochrome_color,
             quantize_rgb, directions, preferred_characters, prior_characters,
-            diversity_tolerance, temporal_tolerance,
+            diversity_tolerance, temporal_tolerance, guidance_grid,
         )
     else:
         numpy_timing: dict[str, float] = {}
@@ -239,7 +301,7 @@ def match_image_cells(
             target, cells, atlas, np, background_color, color_mode,
             monochrome_color, quantize_rgb, directions,
             preferred_characters, prior_characters,
-            diversity_tolerance, temporal_tolerance, numpy_timing,
+            diversity_tolerance, temporal_tolerance, numpy_timing, guidance_grid,
         )
         if timing is not None:
             timing["color_reconstruction_ms"] = numpy_timing.get(
@@ -267,6 +329,7 @@ def _match_with_numpy(
     diversity_tolerance: float,
     temporal_tolerance: float,
     timing: dict[str, float],
+    guidance_grid: GuidanceGrid | None = None,
 ) -> list[list[converter.RenderedCell]]:
     width, height = len(cells[0]), len(cells)
     cell_width, cell_height = atlas.cell_size
@@ -278,9 +341,10 @@ def _match_with_numpy(
     pixel_count = metric_width * metric_height
     full_pixel_count = cell_width * cell_height
     entries = atlas.entries
-    masks_full, masks, denominators, full_denominators, glyph_angles, glyph_coherence, glyph_texture = (
-        _cached_numpy_atlas_arrays(atlas, metric_width, metric_height)
-    )
+    (
+        masks_full, masks, denominators, full_denominators,
+        glyph_angles, glyph_coherence, glyph_texture, glyph_coverage,
+    ) = _cached_numpy_atlas_arrays(atlas, metric_width, metric_height)
     glyph_count = len(entries)
     background_array = np.asarray(background, dtype=np.float32)
     low_adjustment = -background_array
@@ -289,6 +353,26 @@ def _match_with_numpy(
     score_scale = max(1.0, pixel_count * 3.0 * 255.0 * 255.0)
     entry_indices = {entry.character: index for index, entry in enumerate(entries)}
     color_reconstruction_seconds = 0.0
+    guidance_family_penalties = None
+    guidance_detail_penalties = None
+    if guidance_grid is not None:
+        guidance_detail_penalties = np.asarray([
+            _detail_penalty(float(coverage), float(coherence), float(texture))
+            for coverage, coherence, texture in zip(
+                glyph_coverage, glyph_coherence, glyph_texture
+            )
+        ], dtype=np.float32)
+        guidance_family_penalties = {
+            family: np.asarray([
+                _family_penalty(
+                    family, float(coverage), float(coherence), float(texture)
+                )
+                for coverage, coherence, texture in zip(
+                    glyph_coverage, glyph_coherence, glyph_texture
+                )
+            ], dtype=np.float32)
+            for family in _GUIDANCE_FAMILIES
+        }
     for y in range(height):
         strip = np.asarray(metric_target.crop((
             0, y * metric_height, width * metric_width, (y + 1) * metric_height
@@ -370,6 +454,36 @@ def _match_with_numpy(
             scores += (
                 0.018 * direction_confidence[:, None]
                 * glyph_coherence[None, :] * direction_error
+            )
+
+        if guidance_grid is not None:
+            assert guidance_detail_penalties is not None
+            assert guidance_family_penalties is not None
+            detail_values = np.nan_to_num(
+                np.asarray(guidance_grid.detail[y], dtype=np.float32),
+                nan=0.0, posinf=1.0, neginf=0.0,
+            )
+            importance_values = np.nan_to_num(
+                np.asarray(guidance_grid.importance[y], dtype=np.float32),
+                nan=0.0, posinf=1.0, neginf=0.0,
+            )
+            weights = np.clip(detail_values, 0.0, 1.0) * (
+                0.5 + 0.5 * np.clip(importance_values, 0.0, 1.0)
+            )
+            scores += (
+                (_DETAIL_GUIDANCE_WEIGHT * weights)[:, None]
+                * guidance_detail_penalties[None, :]
+            )
+            family_penalty_rows = np.zeros((width, glyph_count), dtype=np.float32)
+            by_family: dict[str, list[int]] = {}
+            for x, family in enumerate(guidance_grid.glyph_family[y]):
+                if family in guidance_family_penalties:
+                    by_family.setdefault(family, []).append(x)
+            for family, indices in by_family.items():
+                family_penalty_rows[indices] = guidance_family_penalties[family]
+            scores += (
+                (_FAMILY_GUIDANCE_WEIGHT * weights)[:, None]
+                * family_penalty_rows
             )
 
         selected_indices: list[int] = []
@@ -472,14 +586,15 @@ def _cached_numpy_atlas_arrays(atlas: GlyphAtlas, width: int, height: int):
     glyph_angles = np.asarray([entry.orientation for entry in atlas.entries], dtype=np.float32)
     glyph_coherence = np.asarray([entry.coherence for entry in atlas.entries], dtype=np.float32)
     glyph_texture = np.asarray([entry.texture for entry in atlas.entries], dtype=np.float32)
+    glyph_coverage = np.asarray([entry.coverage for entry in atlas.entries], dtype=np.float32)
     for array in (
         masks_full, masks, denominators, full_denominators,
-        glyph_angles, glyph_coherence, glyph_texture,
+        glyph_angles, glyph_coherence, glyph_texture, glyph_coverage,
     ):
         array.setflags(write=False)
     return (
         masks_full, masks, denominators, full_denominators,
-        glyph_angles, glyph_coherence, glyph_texture,
+        glyph_angles, glyph_coherence, glyph_texture, glyph_coverage,
     )
 
 
@@ -496,6 +611,7 @@ def _match_without_numpy(
     priors: Sequence[Sequence[str | None]] | None,
     diversity_tolerance: float,
     temporal_tolerance: float,
+    guidance_grid: GuidanceGrid | None = None,
 ) -> list[list[converter.RenderedCell]]:
     """Dependency-free correctness fallback; NumPy is recommended for 1080p."""
     width, height = len(cells[0]), len(cells)
@@ -509,6 +625,13 @@ def _match_without_numpy(
                 (x + 1) * cell_width, (y + 1) * cell_height,
             )).get_flattened_data())
             patch_texture = _patch_texture(patch, cell_width, cell_height)
+            guidance_weight = 0.0
+            guidance_family = "auto"
+            if guidance_grid is not None:
+                guidance_weight = _guidance_weight(
+                    guidance_grid.detail[y][x], guidance_grid.importance[y][x]
+                )
+                guidance_family = str(guidance_grid.glyph_family[y][x])
             scored = []
             for entry in atlas.entries:
                 denominator = 0.0
@@ -542,6 +665,16 @@ def _match_without_numpy(
                     )
                     score += 0.018 * local.coherence * entry.coherence * angle_error
                 score += 0.012 * abs(entry.texture - patch_texture)
+                if guidance_weight > 0.0:
+                    score += guidance_weight * (
+                        _DETAIL_GUIDANCE_WEIGHT * _detail_penalty(
+                            entry.coverage, entry.coherence, entry.texture
+                        )
+                        + _FAMILY_GUIDANCE_WEIGHT * _family_penalty(
+                            guidance_family, entry.coverage,
+                            entry.coherence, entry.texture,
+                        )
+                    )
                 scored.append((score, entry, foreground))
             scored.sort(key=lambda item: item[0])
             best_score = scored[0][0]
@@ -603,6 +736,6 @@ def _measure_mask(values: Sequence[float], width: int, height: int) -> tuple[flo
 
 
 __all__ = [
-    "GlyphAtlas", "GlyphAtlasEntry", "PRINTABLE_ASCII",
-    "calibrate_glyph_atlas", "match_image_cells",
+    "GlyphAtlas", "GlyphAtlasEntry", "MATCHER_ALGORITHM_VERSION",
+    "PRINTABLE_ASCII", "calibrate_glyph_atlas", "match_image_cells",
 ]
