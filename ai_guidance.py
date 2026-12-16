@@ -12,6 +12,7 @@ import base64
 from dataclasses import dataclass, replace
 import io
 import json
+import math
 import os
 from threading import Condition, Thread
 import time
@@ -33,6 +34,15 @@ API_TIMEOUT_SECONDS = 12.0
 
 class GuidanceError(RuntimeError):
     """An optional AI request failed or returned invalid guidance."""
+
+
+def _is_finite_number(value: object) -> bool:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,13 +114,18 @@ class GeminiGuidanceProvider:
     ) -> None:
         if not isinstance(api_key, str) or not api_key.strip():
             raise ValueError("Gemini API key must be a nonempty string.")
-        if not isinstance(model, str) or not model or any(ch.isspace() for ch in model):
+        if not isinstance(model, str):
             raise ValueError("Gemini model must be a nonempty model identifier.")
-        if timeout <= 0:
-            raise ValueError("AI request timeout must be positive.")
+        model = model.strip()
+        if not model:
+            model = DEFAULT_GEMINI_MODEL
+        if any(ch.isspace() for ch in model):
+            raise ValueError("Gemini model must be a nonempty model identifier.")
+        if not _is_finite_number(timeout) or timeout <= 0:
+            raise ValueError("AI request timeout must be a finite positive number.")
         self._api_key = api_key.strip()
         self.model = model
-        self.timeout = timeout
+        self.timeout = float(timeout)
         self._opener = opener
 
     @staticmethod
@@ -184,18 +199,23 @@ class GeminiGuidanceProvider:
                     data["scene_label"] = ""
             return parse_guidance(data, source_size)
         except HTTPError as error:
-            # Never include the request URL in errors: it contains the API key.
+            # Never include the request URL in errors: it can contain the API key.
             try:
                 detail = error.read(1024).decode("utf-8", "replace")
             except OSError:
                 detail = ""
-            detail = detail.replace(self._api_key, "[redacted]")
+            for secret in (self._api_key, quote(self._api_key, safe="")):
+                detail = detail.replace(secret, "[redacted]")
             raise GuidanceError(f"Gemini request failed with HTTP {error.code}: {detail[:500]}") from None
         except (URLError, TimeoutError, OSError) as error:
+            reason = getattr(error, "reason", error)
+            if isinstance(error, TimeoutError) or isinstance(reason, TimeoutError):
+                raise GuidanceError(
+                    f"Gemini request failed: {type(error).__name__} "
+                    f"(timed out after {self.timeout:g} seconds)"
+                ) from None
             raise GuidanceError(f"Gemini request failed: {type(error).__name__}") from None
         except (KeyError, IndexError, TypeError, json.JSONDecodeError, ValueError) as error:
-            if isinstance(error, GuidanceError):
-                raise
             raise GuidanceError(f"Gemini returned invalid scene guidance: {error}") from None
 
 
@@ -270,25 +290,36 @@ class LatestGuidanceWorker:
                     (time.perf_counter() - started) * 1000,
                     f"{type(error).__name__}: {error}",
                 )
+            finally:
+                image = None  # type: ignore[assignment]
             with self._condition:
                 self._in_flight = False
                 self.completed += 1
                 # A newer request supersedes an in-flight response as well as
                 # a queued one, preventing stale masks from replacing fresh data.
-                if request_id == self._next_request_id:
+                if not self._closed and request_id == self._next_request_id:
                     self._result = result
                 else:
                     self.skipped_obsolete += 1
                 self._condition.notify_all()
 
     def close(self, join_timeout: float = 0.25) -> None:
+        """Cancel queued work, clear pending/result references, and stop.
+
+        The worker thread is a daemon and an in-flight provider request cannot
+        be interrupted; ``close()`` waits at most ``join_timeout`` seconds for
+        it. Any late result from an in-flight request is discarded once closed.
+        """
+        if not _is_finite_number(join_timeout):
+            raise ValueError("Worker join timeout must be a finite number.")
         with self._condition:
             if self._closed:
                 return
             self._closed = True
             self._pending = None
+            self._result = None
             self._condition.notify_all()
-        self._thread.join(max(0.0, join_timeout))
+        self._thread.join(max(0.0, float(join_timeout)))
 
 
 class GuidedImageFrameSource:
@@ -322,30 +353,22 @@ class GuidedImageFrameSource:
         if result.guidance is None:
             return
         from scene_guidance import guidance_to_grid
-        from video_analysis import VideoFrameAnalyzer
-        from animation import AnimationEngine
 
-        analyzer = VideoFrameAnalyzer(
-            output_width=self.output_width,
-            char_aspect_ratio=self.char_aspect_ratio,
-            glyph_profiles=self.glyph_profiles,
-            glyph_coverage=self.glyph_coverage or None,
-            temporal_stability=False,
-            directional_rendering=True,
-            color_reconstruction=False,
+        guidance_grid = guidance_to_grid(
+            result.guidance, self.engine.width, self.engine.height
         )
-        analyzer.set_guidance(result.guidance)
-        cells = analyzer.convert(self.image)
-        guidance_grid = guidance_to_grid(result.guidance, len(cells[0]), len(cells))
         # Salient subject masks reduce image-only animation strength in those
         # cells. Other animation configuration, timing and seed remain intact.
         strength_map = tuple(
             tuple(max(0.0, 1.0 - value) for value in row)
             for row in guidance_grid.importance
         )
-        config = replace(self.engine.config, strength_map=strength_map)
-        self.engine = AnimationEngine(cells, config, charset=self.engine.charset)
+        # Reuse the already-converted immutable base cells instead of running
+        # the image through a differently calibrated analyzer/charset.
+        self.engine = self.engine.with_strength_map(strength_map)
         self.guidance_applied = True
+        # The source image is no longer needed once guidance is rasterized.
+        self.image = None
 
     def generate_frame(self, timestamp: float):
         result = self.worker.take_latest()
@@ -362,7 +385,7 @@ def make_guidance_worker(*, disabled: bool = False) -> LatestGuidanceWorker | No
     api_key = os.environ.get("GEMINI_API_KEY", "").strip()
     if disabled or not api_key:
         return None
-    model = os.environ.get("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
+    model = os.environ.get("GEMINI_MODEL", "").strip() or DEFAULT_GEMINI_MODEL
     provider = GeminiGuidanceProvider(api_key, model=model)
     return LatestGuidanceWorker(provider)
 

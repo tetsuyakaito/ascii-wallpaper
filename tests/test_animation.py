@@ -305,3 +305,138 @@ def test_converter_color_cells_are_accepted_without_losing_rgb(tmp_path) -> None
     assert (frame.cells[0][0].red, frame.cells[0][0].green, frame.cells[0][0].blue) == (
         10, 80, 220
     )
+
+
+def test_with_config_and_strength_map_reuse_cells_and_rebuild_derived_state() -> None:
+    base = color_grid(width=8, height=4, character="c", rgb=(80, 120, 160))
+    original_config = AnimationConfig(
+        strength=0.5,
+        wave=GlyphWaveConfig(enabled=True, amplitude=1, wavelength=4),
+        shimmer=AmbientShimmerConfig(enabled=True, count=10, seed=7),
+        light_sweep=LightSweepConfig(enabled=True, intensity=1),
+    )
+    engine = AnimationEngine(base, original_config, charset=CHARSET)
+    strength_map = tuple(tuple(0.0 if x < 2 else 1.0 for x in range(8)) for _ in range(4))
+    updated = engine.with_strength_map(strength_map)
+
+    assert updated is not engine
+    assert updated.width == engine.width and updated.height == engine.height
+    assert updated.charset == engine.charset == CHARSET
+    assert updated.density_order == CHARSET
+    assert updated._base is engine._base
+    assert updated.config.strength_map is strength_map
+    assert updated.config.wave == original_config.wave
+    assert updated.strength_map[0][0] == 0.0
+    assert updated.strength_map[0][2] == pytest.approx(0.5)
+    assert updated.protected_mask == engine.protected_mask
+    # The original engine and its config remain untouched.
+    assert engine.strength_map[0][0] == pytest.approx(0.5)
+
+    frame = updated.generate_frame(0.75)
+    assert frame.width == 8 and frame.height == 4
+    for y in range(4):
+        for x in range(2):
+            assert frame.cells[y][x] == base[y][x]
+
+    protected_config = AnimationConfig(
+        protected_regions=(RectRegion(0, 0, 2, 4),),
+        wave=GlyphWaveConfig(enabled=True, amplitude=1),
+    )
+    protected = updated.with_config(protected_config)
+    assert protected.protected_mask[0][0] is True
+    assert protected.strength_map[0][0] == 0.0
+    assert protected.generate_frame(1.0).cells[0][0] == base[0][0]
+
+    with pytest.raises(ValueError, match="configuration"):
+        engine.with_config(object())
+    with pytest.raises(ValueError, match="Strength map dimensions"):
+        engine.with_strength_map(((1.0,),))
+
+
+def test_explicit_density_order_drives_wave_glyph_ranks() -> None:
+    # Coverage ranks are deliberately not in charset order.
+    density_order = "bdac"
+    engine = AnimationEngine(
+        "dddd",
+        AnimationConfig(
+            wave=GlyphWaveConfig(
+                enabled=True, speed=1, amplitude=1, wavelength=4,
+                direction="horizontal",
+            )
+        ),
+        charset="abcd",
+        density_order=density_order,
+    )
+    assert engine.density_order == density_order
+    # At t=1 the first column's sine phase is -pi/2, shifting one rank down.
+    frame = engine.generate_frame(1.0)
+    expected_density = density_order.index("d") - 1
+    assert frame.cells[0][0].character == density_order[expected_density] == "b"
+
+    # The same base with charset ordering would have produced "c" instead.
+    plain = AnimationEngine(
+        "dddd",
+        AnimationConfig(
+            wave=GlyphWaveConfig(
+                enabled=True, speed=1, amplitude=1, wavelength=4,
+                direction="horizontal",
+            )
+        ),
+        charset="abcd",
+    )
+    assert plain.generate_frame(1.0).cells[0][0].character == "c"
+
+    sequence_order = AnimationEngine(
+        "dddd",
+        AnimationConfig(
+            wave=GlyphWaveConfig(
+                enabled=True, speed=1, amplitude=1, wavelength=4,
+                direction="horizontal",
+            )
+        ),
+        charset="abcd",
+        density_order=list("bdac"),
+    )
+    assert sequence_order.density_order == density_order
+
+
+def test_density_order_from_coverage_sorts_nonmonotonic_coverage() -> None:
+    from animation import density_order_from_coverage
+
+    coverage = {"a": 0.1, "b": 0.9, "c": 0.2, "d": 0.8, "e": 0.8}
+    assert density_order_from_coverage("abcde", coverage) == "bdeca"
+    with pytest.raises(ValueError, match="missing"):
+        density_order_from_coverage("abcd", {"a": 0.1, "b": 0.2, "c": 0.3})
+    with pytest.raises(ValueError, match="coverage"):
+        density_order_from_coverage("abcd", {"a": 0.1, "b": float("nan"), "c": 0.3, "d": 0.4})
+    with pytest.raises(ValueError, match="permutation"):
+        AnimationEngine("dddd", charset="abcd", density_order="abc!")
+    with pytest.raises(ValueError, match="permutation"):
+        AnimationEngine("dddd", charset="abcd", density_order="abc")
+
+
+def test_preview_wave_uses_measured_coverage_density_ranks(monkeypatch) -> None:
+    from pathlib import Path
+
+    import preview
+
+    coverage = {"a": 0.1, "b": 0.9, "c": 0.2, "d": 0.8}
+
+    def fake_convert(image_path, output_width=4, charset="abcd", glyph_coverage=None, **_kwargs):
+        return [[converter.RenderedCell("d", 100, 110, 120) for _ in range(4)]]
+
+    monkeypatch.setattr(converter, "convert_to_cells", fake_convert)
+    engine = preview._animation_engine(
+        Path("unused.png"),
+        4,
+        char_aspect_ratio=1.0,
+        glyph_coverage=coverage,
+        charset="abcd",
+    )
+    assert engine.density_order == "bdca"
+    # Wave speed 1.7 / wavelength 48 at t = 48 / (4 * 1.7) puts the first
+    # column's shift near -0.675, moving "d" from rank 1 to rank 0 ("b")
+    # rather than raw charset predecessor "c".
+    timestamp = 48.0 / (4 * 1.7)
+    frame = engine.generate_frame(timestamp)
+    assert frame.cells[0][0].character == "b"

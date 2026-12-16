@@ -10,8 +10,8 @@ from __future__ import annotations
 
 import math
 import random
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Literal
 
 import converter
@@ -236,13 +236,20 @@ class AnimationEngine:
         base_ascii: str | Sequence[str] | Sequence[Sequence[converter.RenderedCell]],
         config: AnimationConfig | None = None,
         charset: str = converter.DEFAULT_CHARSET,
+        *,
+        density_order: str | Sequence[str] | None = None,
     ) -> None:
-        self.config = config or AnimationConfig()
+        if config is not None and not isinstance(config, AnimationConfig):
+            raise ValueError("Animation configuration must be an AnimationConfig instance.")
+        self.config = config if config is not None else AnimationConfig()
         self.charset = _validate_charset(charset)
-        self._base = _coerce_base(base_ascii, self.charset)
+        self.density_order = _validate_density_order(self.charset, density_order)
+        self._base = _coerce_base(base_ascii, self.density_order)
         self.height = len(self._base)
         self.width = len(self._base[0])
+        self._initialize_derived()
 
+    def _initialize_derived(self) -> None:
         protected = [[False] * self.width for _ in range(self.height)]
         for region in self.config.protected_regions:
             self._validate_region_bounds(region)
@@ -263,6 +270,32 @@ class AnimationEngine:
         self._shimmer_angular_speed = 2 * math.pi * self.config.shimmer.frequency
         self._shimmer_phases = self._prepare_shimmer()
         self._particle_seeds = self._prepare_particles()
+
+    def with_config(self, config: AnimationConfig) -> "AnimationEngine":
+        """Return an engine with new effects reusing the existing base cells.
+
+        The immutable base grid, charset, density ordering, dimensions, and
+        per-cell density indices are shared rather than reconverted, so late
+        configuration updates (such as AI guidance strength maps) preserve the
+        exact glyphs and colors of the original render.
+        """
+        if not isinstance(config, AnimationConfig):
+            raise ValueError("Animation configuration must be an AnimationConfig instance.")
+        updated = object.__new__(AnimationEngine)
+        updated.config = config
+        updated.charset = self.charset
+        updated.density_order = self.density_order
+        updated._base = self._base
+        updated.height = self.height
+        updated.width = self.width
+        updated._initialize_derived()
+        return updated
+
+    def with_strength_map(
+        self, strength_map: Sequence[Sequence[float]] | None
+    ) -> "AnimationEngine":
+        """Return an engine whose strength map replaces the current one."""
+        return self.with_config(replace(self.config, strength_map=strength_map))
 
     def _validate_region_bounds(self, region: RectRegion) -> None:
         if region.x + region.width > self.width or region.y + region.height > self.height:
@@ -438,10 +471,10 @@ class AnimationEngine:
                     phase = self._wave_phases[y][x] - self._wave_angular_speed * timestamp
                     shift = wave.amplitude * math.sin(phase) * strength
                     density = min(
-                        len(self.charset) - 1,
+                        len(self.density_order) - 1,
                         max(0, round(base.density_index + shift)),
                     )
-                    character = self.charset[density]
+                    character = self.density_order[density]
 
                 color_factor = 1.0
                 shimmer_phase = self._shimmer_phases.get((x, y))
@@ -483,9 +516,66 @@ def _validate_charset(charset: str) -> str:
     return charset
 
 
+def _validate_density_order(
+    charset: str,
+    density_order: str | Sequence[str] | None,
+) -> str:
+    """Resolve the densest-to-lightest glyph ordering used by glyph waves."""
+    if density_order is None:
+        return charset
+    if isinstance(density_order, str):
+        order = density_order
+    elif isinstance(density_order, Sequence) and not isinstance(
+        density_order, (bytes, bytearray)
+    ):
+        characters = tuple(density_order)
+        if any(not isinstance(character, str) or len(character) != 1 for character in characters):
+            raise ValueError("Density order must contain single-character strings.")
+        order = "".join(characters)
+    else:
+        raise ValueError("Density order must be a string or a sequence of characters.")
+    if (
+        len(order) < 2
+        or len(set(order)) != len(order)
+        or any(not character.isprintable() for character in order)
+    ):
+        raise ValueError("Density order must contain at least two unique printable characters.")
+    if len(order) != len(charset) or set(order) != set(charset):
+        raise ValueError("Density order must be a permutation of the configured charset.")
+    return order
+
+
+def density_order_from_coverage(
+    charset: str,
+    glyph_coverage: Mapping[str, float],
+) -> str:
+    """Order a charset from densest to lightest measured glyph coverage.
+
+    Ties retain the original charset order so calibration is deterministic.
+    """
+    _validate_charset(charset)
+    if not isinstance(glyph_coverage, Mapping):
+        raise ValueError("Glyph coverage must map each charset character to a value.")
+    entries: list[tuple[str, float]] = []
+    for character in charset:
+        if character not in glyph_coverage:
+            raise ValueError(f"Glyph coverage is missing character {character!r}.")
+        value = glyph_coverage[character]
+        if (
+            not isinstance(value, (int, float))
+            or isinstance(value, bool)
+            or not math.isfinite(value)
+            or not 0 <= value <= 1
+        ):
+            raise ValueError("Glyph coverage values must be finite numbers from 0 to 1.")
+        entries.append((character, float(value)))
+    entries.sort(key=lambda item: (-item[1], charset.index(item[0])))
+    return "".join(character for character, _coverage in entries)
+
+
 def _coerce_base(
     base_ascii: str | Sequence[str] | Sequence[Sequence[converter.RenderedCell]],
-    charset: str,
+    density_order: str,
 ) -> tuple[tuple[_BaseCell, ...], ...]:
     """Convert a text or converter cell grid into immutable animation cells."""
     if isinstance(base_ascii, str):
@@ -508,7 +598,7 @@ def _coerce_base(
                 if not isinstance(cell, converter.RenderedCell):
                     raise ValueError("Cell input must contain converter.RenderedCell values.")
                 try:
-                    density_index = charset.index(cell.character)
+                    density_index = density_order.index(cell.character)
                 except ValueError:
                     raise ValueError(
                         f"Base glyph {cell.character!r} is not in the configured charset."
@@ -528,12 +618,12 @@ def _coerce_base(
         base_row = []
         for character in row:
             try:
-                density_index = charset.index(character)
+                density_index = density_order.index(character)
             except ValueError:
                 raise ValueError(
                     f"Base glyph {character!r} is not in the configured charset."
                 ) from None
-            gray = round(255 * density_index / (len(charset) - 1))
+            gray = round(255 * density_index / (len(density_order) - 1))
             base_cell = converter.RenderedCell(character, gray, gray, gray)
             base_row.append(_BaseCell(base_cell, density_index))
         rows.append(tuple(base_row))

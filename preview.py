@@ -15,29 +15,10 @@ from animation import (
     AnimationEngine,
     GlyphWaveConfig,
     LightSweepConfig,
+    density_order_from_coverage,
 )
+from cli_utils import VIDEO_SUFFIXES, parse_resolution as _resolution, parse_rgb as _rgb
 from renderer import PygameRenderer, RealtimePreview, RendererConfig
-
-
-def _resolution(value: str) -> tuple[int, int]:
-    try:
-        width_text, height_text = value.lower().split("x", maxsplit=1)
-        width, height = int(width_text), int(height_text)
-    except (ValueError, AttributeError):
-        raise argparse.ArgumentTypeError("resolution must be written WIDTHxHEIGHT") from None
-    if width < 1 or height < 1:
-        raise argparse.ArgumentTypeError("resolution dimensions must be positive")
-    return width, height
-
-
-def _rgb(value: str) -> tuple[int, int, int]:
-    try:
-        parts = tuple(int(channel.strip()) for channel in value.split(","))
-    except ValueError:
-        raise argparse.ArgumentTypeError("background must be three comma-separated integers") from None
-    if len(parts) != 3 or any(channel < 0 or channel > 255 for channel in parts):
-        raise argparse.ArgumentTypeError("background channels must be between 0 and 255")
-    return parts  # type: ignore[return-value]
 
 
 def make_parser() -> argparse.ArgumentParser:
@@ -138,7 +119,20 @@ def _animation_engine(
             enabled=True, speed=2.4, width=7.0, intensity=0.16
         ),
     )
-    return AnimationEngine(cells, config, charset=charset)
+    density_order = None
+    if glyph_coverage is not None and isinstance(glyph_coverage, Mapping):
+        try:
+            density_order = density_order_from_coverage(charset, glyph_coverage)
+        except (TypeError, ValueError):
+            # Mismatched calibration data should not break legacy previews;
+            # the converter validates coverage itself when it applies it.
+            density_order = None
+    return AnimationEngine(
+        cells, config, charset=charset, density_order=density_order
+    )
+
+
+build_animation_engine = _animation_engine
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -166,10 +160,6 @@ def main(argv: list[str] | None = None) -> int:
         try:
             glyph_coverage = renderer.calibrate_glyph_coverage(converter.DEFAULT_CHARSET)
             guidance_worker = make_guidance_worker(disabled=arguments.no_ai_guidance)
-            glyph_profiles = (
-                renderer.calibrate_video_glyph_profiles()
-                if guidance_worker is not None else None
-            )
             char_aspect_ratio = converter.calculate_character_aspect_ratio(
                 *renderer.cell_metrics
             )
@@ -180,9 +170,7 @@ def main(argv: list[str] | None = None) -> int:
                     file=sys.stderr,
                     flush=True,
                 )
-            if arguments.image.suffix.lower() in {
-                ".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".mpeg", ".mpg",
-            }:
+            if arguments.image.suffix.lower() in VIDEO_SUFFIXES:
                 from video_playback import VideoPlayback
                 from video_source import VideoSource
 
@@ -193,7 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                         output_width=arguments.width,
                         char_aspect_ratio=char_aspect_ratio,
                         glyph_coverage=glyph_coverage,
-                        glyph_profiles=glyph_profiles,
+                        glyph_profiles=None,
                         speed=arguments.speed,
                         loop=arguments.loop,
                         guidance_worker=guidance_worker,
@@ -216,8 +204,9 @@ def main(argv: list[str] | None = None) -> int:
                         output_width=arguments.width,
                         char_aspect_ratio=char_aspect_ratio,
                         glyph_coverage=glyph_coverage,
-                        glyph_profiles=glyph_profiles or {},
+                        glyph_profiles={},
                     )
+                    del source_image
                 performance = RealtimePreview(frame_source, renderer, arguments.fps).run()
                 if guidance_worker is not None and frame_source.last_error:
                     print(

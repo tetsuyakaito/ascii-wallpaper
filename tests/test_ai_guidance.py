@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import io
 import json
+import math
 import os
 from threading import Event
 import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
 
 import pytest
 from PIL import Image
@@ -279,3 +283,245 @@ def test_static_guidance_protects_salient_subject_and_keeps_animation_config() -
     assert source.engine.config.wave == config.wave
     assert source.engine.config.strength_map[1][3] < 0.5
     assert frame.timestamp == pytest.approx(0.25)
+
+
+@pytest.mark.parametrize(
+    "timeout",
+    [0, -0.5, float("nan"), float("inf"), float("-inf"), "12", True, None],
+)
+def test_provider_rejects_invalid_or_nonfinite_timeout(timeout) -> None:
+    with pytest.raises(ValueError, match="timeout"):
+        GeminiGuidanceProvider("dummy-key", timeout=timeout)
+
+
+def test_provider_blank_model_falls_back_to_default() -> None:
+    provider = GeminiGuidanceProvider("dummy-key", model="   ")
+    assert provider.model == DEFAULT_GEMINI_MODEL
+    trimmed = GeminiGuidanceProvider("dummy-key", model="  custom-model  ")
+    assert trimmed.model == "custom-model"
+    with pytest.raises(ValueError, match="model"):
+        GeminiGuidanceProvider("dummy-key", model="bad model")
+    with pytest.raises(ValueError, match="model"):
+        GeminiGuidanceProvider("dummy-key", model=123)
+
+
+def test_blank_gemini_model_environment_falls_back_to_default(monkeypatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "provided-key")
+    monkeypatch.setenv("GEMINI_MODEL", "   ")
+    worker = make_guidance_worker()
+    assert worker is not None
+    try:
+        assert worker.provider.model == DEFAULT_GEMINI_MODEL
+    finally:
+        worker.close()
+
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    worker = make_guidance_worker()
+    assert worker is not None
+    try:
+        assert worker.provider.model == DEFAULT_GEMINI_MODEL
+    finally:
+        worker.close()
+
+
+def test_provider_http_error_redacts_api_key_from_body_and_url() -> None:
+    secret = "sk-test+secret/with=chars"
+    body = (
+        f"denied for {secret} encoded={quote(secret, safe='')} "
+        + "x" * 1200
+    ).encode()
+    error = HTTPError(
+        f"https://example.invalid/?key={quote(secret, safe='')}",
+        403,
+        "Forbidden",
+        {},
+        io.BytesIO(body),
+    )
+
+    def opener(_request, timeout):
+        assert timeout > 0
+        raise error
+
+    provider = GeminiGuidanceProvider(secret, opener=opener)
+    with pytest.raises(GuidanceError) as raised:
+        provider.analyze(Image.new("RGB", (8, 8)))
+    message = str(raised.value)
+    assert "HTTP 403" in message
+    assert secret not in message
+    assert quote(secret, safe="") not in message
+    assert "[redacted]" in message
+
+
+def test_provider_timeout_raises_guidance_error_without_secrets() -> None:
+    secret = "dummy-secret"
+
+    def opener(_request, timeout):
+        raise TimeoutError("socket timed out")
+
+    provider = GeminiGuidanceProvider(secret, timeout=1.5, opener=opener)
+    with pytest.raises(GuidanceError) as raised:
+        provider.analyze(Image.new("RGB", (8, 8)))
+    message = str(raised.value)
+    assert "timed out" in message
+    assert secret not in message
+
+    def url_opener(_request, timeout):
+        raise URLError(TimeoutError("timed out"))
+
+    with pytest.raises(GuidanceError, match="timed out"):
+        GeminiGuidanceProvider(secret, opener=url_opener).analyze(
+            Image.new("RGB", (8, 8))
+        )
+
+
+def test_worker_close_clears_pending_and_discards_in_flight_result() -> None:
+    started = Event()
+    release = Event()
+
+    class Provider:
+        def analyze(self, _image):
+            started.set()
+            assert release.wait(2)
+            return _guidance()
+
+    worker = LatestGuidanceWorker(Provider())
+    try:
+        worker.submit(Image.new("RGB", (8, 8), (1, 0, 0)), 0)
+        assert started.wait(2)
+        worker.submit(Image.new("RGB", (8, 8), (2, 0, 0)), 1)
+        worker.close(join_timeout=0.01)
+        assert worker._closed
+        assert worker._pending is None
+        assert worker._result is None
+        assert worker.take_latest() is None
+        with pytest.raises(RuntimeError, match="closed"):
+            worker.submit(Image.new("RGB", (8, 8)), 2)
+        release.set()
+        worker._thread.join(2)
+        assert not worker._thread.is_alive()
+        assert worker._result is None
+        assert worker.take_latest() is None
+    finally:
+        release.set()
+        worker.close()
+
+
+def test_worker_close_clears_completed_result() -> None:
+    class Provider:
+        def analyze(self, _image):
+            return _guidance()
+
+    worker = LatestGuidanceWorker(Provider())
+    try:
+        worker.submit(Image.new("RGB", (8, 8)), 0)
+        deadline = time.monotonic() + 2
+        while time.monotonic() < deadline and worker.completed == 0:
+            time.sleep(0.005)
+        assert worker.completed == 1
+        assert worker._result is not None
+        worker.close()
+        assert worker._result is None
+        assert worker.take_latest() is None
+    finally:
+        worker.close()
+
+
+def test_guided_image_source_updates_strength_map_and_preserves_base_cells() -> None:
+    class ReadyWorker:
+        def take_latest(self):
+            return GuidanceResult(1, 0, _guidance(), 3.0)
+
+    base = [
+        [converter.RenderedCell(".", 10 + x, 20 + y, 30) for x in range(8)]
+        for y in range(4)
+    ]
+    engine = AnimationEngine(base, AnimationConfig())
+    source = GuidedImageFrameSource(
+        Image.new("RGB", (64, 32), (100, 100, 100)), engine, ReadyWorker(),
+        output_width=8, char_aspect_ratio=0.5,
+        glyph_coverage={".": 0.1}, glyph_profiles={},
+    )
+    frame = source.generate_frame(0.0)
+    assert source.guidance_applied
+    assert source.last_error is None
+    assert source.image is None
+    assert source.engine is not engine
+    assert source.engine.width == engine.width == 8
+    assert source.engine.height == engine.height == 4
+    assert source.engine.charset == engine.charset
+    assert source.engine.density_order == engine.density_order
+    assert source.engine._base == engine._base
+    assert frame.width == 8 and frame.height == 4
+    assert frame.cells == engine.generate_frame(0.0).cells
+    # Salient subject cells get reduced animation strength; outer cells keep it.
+    assert 0 < source.engine.strength_map[1][3] < 0.5
+    assert source.engine.strength_map[0][0] == pytest.approx(1.0)
+    assert source.engine.strength_map[0][0] > source.engine.strength_map[1][3]
+
+
+def test_preview_guided_source_tolerates_directional_profiles_charset_mismatch(tmp_path) -> None:
+    from PIL import ImageDraw
+    from preview import _animation_engine
+    from video_analysis import GlyphProfile
+
+    image_path = tmp_path / "stripes.png"
+    image = Image.new("RGB", (64, 32), (0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    for x in range(0, 64, 2):
+        draw.line((x, 0, x, 31), fill=(240, 240, 240), width=1)
+    image.save(image_path)
+
+    # Calibration is intentionally non-monotonic relative to charset order.
+    glyph_coverage = {
+        "@": 0.95, "#": 0.80, "%": 0.35, "*": 0.55, "+": 0.25,
+        "=": 0.15, "-": 0.10, ":": 0.06, ".": 0.02, " ": 0.0,
+    }
+    engine = _animation_engine(
+        image_path,
+        output_width=8,
+        char_aspect_ratio=0.5,
+        glyph_coverage=glyph_coverage,
+    )
+    assert engine.charset == converter.DEFAULT_CHARSET
+    assert engine.density_order == "".join(
+        sorted(converter.DEFAULT_CHARSET, key=lambda ch: (-glyph_coverage[ch], converter.DEFAULT_CHARSET.index(ch)))
+    )
+    profiles = {
+        character: GlyphProfile(character, coverage, angle, coherence)
+        for character, coverage, angle, coherence in (
+            ("|", 0.25, 0.0, 0.95),
+            ("/", 0.25, math.pi / 4, 0.95),
+            ("\\", 0.25, -math.pi / 4, 0.95),
+            ("_", 0.25, math.pi / 2, 0.95),
+            ("-", 0.10, math.pi / 2, 0.90),
+            ("=", 0.15, math.pi / 2, 0.90),
+        )
+    }
+
+    class ReadyWorker:
+        def take_latest(self):
+            guidance = parse_guidance(
+                {"regions": [_raw_region(glyph_family="directional")]},
+                (64, 32),
+            )
+            return GuidanceResult(1, 0, guidance, 2.0)
+
+    base_cells = engine._base
+    source = GuidedImageFrameSource(
+        image,
+        engine,
+        ReadyWorker(),
+        output_width=8,
+        char_aspect_ratio=0.5,
+        glyph_coverage=glyph_coverage,
+        glyph_profiles=profiles,
+    )
+    frame = source.generate_frame(0.5)
+    assert source.guidance_applied
+    assert source.last_error is None
+    assert source.image is None
+    assert source.engine.width == engine.width and source.engine.height == engine.height
+    assert source.engine.charset == converter.DEFAULT_CHARSET
+    assert source.engine._base is base_cells
+    assert frame.width == engine.width and frame.height == engine.height
+    assert source.engine.strength_map[1][3] < source.engine.strength_map[0][0]
