@@ -39,6 +39,7 @@ def _run_mode(
     font_path: Path | None,
     quality: str | None,
     glyph_only: bool,
+    graphics_glyphs: bool = False,
 ) -> dict[str, object]:
     os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
     os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
@@ -53,7 +54,9 @@ def _run_mode(
     cell_metrics = renderer.cell_metrics
     aspect = converter.calculate_character_aspect_ratio(*cell_metrics)
     use_atlas = mode == "automatic-fhd-atlas"
-    preset = resolve_quality(quality, is_video=True, glyph_only=glyph_only)
+    preset = resolve_quality(
+        quality, is_video=True, glyph_only=glyph_only, graphics_glyphs=graphics_glyphs,
+    )
     # The legacy and enhanced 80-column modes stay on their historical
     # converter/renderer path; presets describe the atlas matcher.
     active_preset = preset if use_atlas else None
@@ -177,6 +180,10 @@ def main() -> int:
         ),
     )
     parser.add_argument(
+        "--graphics-glyphs", action="store_true",
+        help="Use the opt-in Unicode block/Braille palette in automatic atlas mode.",
+    )
+    parser.add_argument(
         "--glyph-only", action="store_true",
         help="Disable per-cell background fill in the automatic atlas mode",
     )
@@ -194,7 +201,7 @@ def main() -> int:
     if args._internal_mode:
         result = _run_mode(
             args.video, args._internal_mode, args.frames, args.font_size,
-            args.font_path, args.quality, args.glyph_only,
+            args.font_path, args.quality, args.glyph_only, args.graphics_glyphs,
         )
         print(json.dumps(result))
         return 0
@@ -212,6 +219,8 @@ def main() -> int:
             command.extend(("--quality", args.quality))
         if args.glyph_only:
             command.append("--glyph-only")
+        if args.graphics_glyphs:
+            command.append("--graphics-glyphs")
         completed = subprocess.run(command, check=True, text=True, capture_output=True)
         for warning in completed.stderr.splitlines():
             print(warning, file=sys.stderr)

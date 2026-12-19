@@ -55,9 +55,8 @@ def make_parser() -> argparse.ArgumentParser:
         choices=QUALITY_CHOICES,
         default=None,
         help=(
-            "Render quality preset: fast (ASCII), balanced (extended Unicode), "
-            "or detailed (Braille). Defaults to detailed for images and "
-            "balanced for video."
+            "Render quality preset. Defaults to detailed for images and balanced "
+            "for video. All presets use printable ASCII unless --graphics-glyphs is set."
         ),
     )
     parser.add_argument(
@@ -65,10 +64,13 @@ def make_parser() -> argparse.ArgumentParser:
     )
     render_style = parser.add_mutually_exclusive_group()
     render_style.add_argument(
-        "--text-only", action="store_true",
-        help="Use printable ASCII ink only, keeping the selected quality tuning.",
+        "--text-only", action="store_true", help=argparse.SUPPRESS,
     )
     render_style.add_argument(
+        "--graphics-glyphs", action="store_true",
+        help="Opt in to Unicode blocks/shades (balanced) or add Braille (detailed).",
+    )
+    parser.add_argument(
         "--background-fill",
         action="store_true",
         help="Opt in to painting fitted per-cell background rectangles.",
@@ -144,6 +146,17 @@ def main(argv: list[str] | None = None) -> int:
     is_video = args.source.suffix.lower() in VIDEO_SUFFIXES
     if (args.rebuild_cache or args.live or args.clear_cache) and not is_video:
         parser.error("--rebuild-cache, --live, and --clear-cache apply to video inputs")
+    try:
+        preset = resolve_quality(
+            args.quality,
+            is_video=is_video,
+            glyph_only=args.glyph_only,
+            background_fill=args.background_fill,
+            text_only=args.text_only,
+            graphics_glyphs=args.graphics_glyphs,
+        )
+    except ValueError as error:
+        parser.error(str(error))
     if args.clear_cache:
         try:
             removed, removed_bytes = PreRenderedVideoCache().clear_source(args.source)
@@ -156,14 +169,6 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         return 0
-
-    preset = resolve_quality(
-        args.quality,
-        is_video=is_video,
-        glyph_only=args.glyph_only,
-        background_fill=args.background_fill,
-        text_only=args.text_only,
-    )
 
     renderer = None
     guidance_worker = None
@@ -361,6 +366,7 @@ def _run_cached_video(
             glyph_only=bool(getattr(args, "glyph_only", False)),
             background_fill=bool(getattr(args, "background_fill", False)),
             text_only=bool(getattr(args, "text_only", False)),
+            graphics_glyphs=bool(getattr(args, "graphics_glyphs", False)),
         )
     cache = PreRenderedVideoCache()
     char_aspect = converter.calculate_character_aspect_ratio(*renderer.cell_metrics)

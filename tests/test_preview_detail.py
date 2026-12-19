@@ -7,7 +7,7 @@ from PIL import Image, ImageDraw
 
 import converter
 import preview
-from render_presets import PRESETS, QUALITY_CHOICES, resolve_quality
+from render_presets import PRESETS, PRINTABLE_ASCII, QUALITY_CHOICES, resolve_quality
 from renderer import PygameRenderer, RendererConfig, rgb_to_xterm256
 
 
@@ -39,6 +39,11 @@ def test_cli_parses_quality_and_glyph_only_flags() -> None:
     defaults = parser.parse_args(["samples/img1.jpg"])
     assert defaults.quality is None
     assert defaults.glyph_only is False
+    assert defaults.graphics_glyphs is False
+    graphics = parser.parse_args(["samples/img1.jpg", "--graphics-glyphs", "--background-fill"])
+    assert graphics.graphics_glyphs and graphics.background_fill
+    with pytest.raises(SystemExit):
+        parser.parse_args(["samples/img1.jpg", "--text-only", "--graphics-glyphs"])
 
     selected = parser.parse_args(
         ["samples/vid1.mp4", "--quality", "fast", "--glyph-only"]
@@ -55,8 +60,10 @@ def test_default_quality_is_detailed_for_stills_and_balanced_for_video() -> None
     video = resolve_quality(None, is_video=True)
     assert still.name == "detailed"
     assert video.name == "balanced"
-    assert still.glyph_set == "braille"
-    assert video.glyph_set == "extended"
+    assert still.glyph_set == video.glyph_set == "ascii"
+    assert still.charset == video.charset == PRINTABLE_ASCII
+    assert resolve_quality(None, is_video=False, graphics_glyphs=True).glyph_set == "braille"
+    assert resolve_quality(None, is_video=True, graphics_glyphs=True).glyph_set == "extended"
     assert still.background_fill is False and video.background_fill is False
 
 
@@ -69,7 +76,7 @@ def test_glyph_only_disables_background_fill_for_any_preset() -> None:
     assert explicit.name == "fast" and explicit.glyph_set == "ascii"
 
 
-def test_static_engine_with_preset_uses_extended_atlas_and_fills_backgrounds(
+def test_static_engine_can_opt_into_extended_atlas_without_filling_backgrounds(
     tmp_path, monkeypatch
 ) -> None:
     renderer, atlas = _calibrated_atlas(monkeypatch, "detailed")
@@ -77,7 +84,7 @@ def test_static_engine_with_preset_uses_extended_atlas_and_fills_backgrounds(
         image = _bright_pattern_image()
         image_path = tmp_path / "bright.png"
         image.save(image_path)
-        preset = resolve_quality("detailed")
+        preset = resolve_quality("detailed", graphics_glyphs=True)
         engine = preview._animation_engine(
             image_path,
             16,
@@ -119,10 +126,35 @@ def test_static_engine_glyph_only_leaves_backgrounds_transparent(
             charset=atlas.charset,
             glyph_atlas=atlas,
             source_image=image,
-            render_preset=resolve_quality("balanced", glyph_only=True),
+            render_preset=resolve_quality("balanced", glyph_only=True, graphics_glyphs=True),
         )
         cells = [base.cell for row in engine._base for base in row]
         assert all(cell.background is None for cell in cells)
+    finally:
+        renderer.close()
+
+
+def test_default_text_preserves_canvas_and_draws_colored_ink(monkeypatch) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    canvas = (13, 37, 61)
+    renderer = PygameRenderer(RendererConfig(resolution=(80, 60), background_color=canvas))
+    try:
+        preset = resolve_quality("balanced")
+        atlas = renderer.calibrate_glyph_atlas(preset.charset)
+        image = Image.new("RGB", (80, 60), (225, 90, 30))
+        engine = preview._animation_engine(
+            None, 5, glyph_atlas=atlas, source_image=image,
+            background_color=canvas, render_preset=preset,
+        )
+        for t in (0.0, 1.0):
+            frame = engine.generate_frame(t)
+            cells = [cell for row in frame.cells for cell in row]
+            assert all(cell.character in PRINTABLE_ASCII and cell.background is None for cell in cells)
+            raster = renderer.rasterize_frame(frame, (80, 60))
+            colors = set(raster.get_flattened_data())
+            assert canvas in colors
+            assert any(red > max(green, blue) for red, green, blue in colors)
     finally:
         renderer.close()
 
@@ -224,7 +256,7 @@ def test_preview_main_static_uses_detailed_preset_and_atlas(tmp_path, monkeypatc
 
     assert preview.main([str(image_path)]) == 0
     assert renderer.closed
-    assert renderer.calibrated_charsets == [PRESETS["detailed"].charset]
+    assert renderer.calibrated_charsets == [PRINTABLE_ASCII]
     kwargs = captured["engine_kwargs"]
     assert captured["output_width"] == 120
     assert kwargs["glyph_atlas"] is renderer.atlas
@@ -337,7 +369,7 @@ def test_preview_main_video_uses_balanced_preset_and_atlas(tmp_path, monkeypatch
 
     assert preview.main([str(video_path), "--glyph-only", "--speed", "2.0"]) == 0
     assert renderer.closed
-    assert renderer.calibrated_charsets == [PRESETS["balanced"].charset]
+    assert renderer.calibrated_charsets == [PRINTABLE_ASCII]
     assert captured["playback_renderer"] is renderer
     assert captured["glyph_atlas"] is renderer.atlas
     assert captured["render_preset"].name == "balanced"

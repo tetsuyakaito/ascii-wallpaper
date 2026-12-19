@@ -54,6 +54,10 @@ def main() -> int:
         help="Render preset for the automatic render (default: detailed for stills)",
     )
     parser.add_argument(
+        "--graphics-glyphs", action="store_true",
+        help="Use the opt-in Unicode block/Braille palette for the automatic render.",
+    )
+    parser.add_argument(
         "--glyph-only", action="store_true",
         help="Disable per-cell background fill in the automatic render",
     )
@@ -71,7 +75,8 @@ def main() -> int:
     if not args.image.is_file():
         parser.error(f"image not found: {args.image}")
     preset = resolve_quality(
-        args.quality, is_video=False, glyph_only=args.glyph_only
+        args.quality, is_video=False, glyph_only=args.glyph_only,
+        graphics_glyphs=args.graphics_glyphs,
     )
     source = converter.load_image(args.image)
     output = args.output.resolve()

@@ -269,23 +269,24 @@ def resolve_quality(
     glyph_only: bool = False,
     background_fill: bool = False,
     text_only: bool = False,
+    graphics_glyphs: bool = False,
 ) -> RenderPreset:
-    """Return a validated preset; best detail for stills, balanced for video."""
+    """Resolve quality tuning and the default printable text or opt-in graphics."""
     if quality is None:
         quality = "balanced" if is_video else "detailed"
     if not isinstance(quality, str) or quality not in PRESETS:
         allowed = ", ".join(QUALITY_CHOICES)
         raise ValueError(f"Unknown render quality {quality!r}; choose one of: {allowed}.")
     preset = PRESETS[quality]
-    # The project's signature look is colored glyph ink on an empty
-    # background. Per-cell fill is an explicit opt-in.
-    if text_only:
-        if background_fill:
-            raise ValueError("Text-only rendering cannot paint cell backgrounds.")
-        return replace(
-            preset, glyph_set="ascii", charset=PRINTABLE_ASCII, background_fill=False
-        )
+    if text_only and background_fill:
+        raise ValueError("Text-only rendering cannot paint cell backgrounds.")
+    if text_only and graphics_glyphs:
+        raise ValueError("Text-only rendering cannot use graphics glyphs.")
     paint = bool(background_fill) and not glyph_only
+    # Palette selection is independent of contrast/sharpness and cell fill.
+    # Preserve the old text-only and graphics metadata so valid caches can be reused.
+    if not graphics_glyphs:
+        preset = replace(preset, glyph_set="ascii", charset=PRINTABLE_ASCII)
     return replace(preset, background_fill=paint)
 
 

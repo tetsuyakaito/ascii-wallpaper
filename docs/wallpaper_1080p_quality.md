@@ -20,17 +20,16 @@ direction/flow analysis and go directly to the renderer. Video never uses
 texture; it ranks masks at half-cell resolution, then fits the selected glyph's
 background and foreground colors from the full-resolution cell.
 
-Three render presets control glyph repertoire, dynamic-range enhancement, and
-matcher tuning. Still images default to `detailed`; video defaults to
-`balanced`. Both `preview.py` and `wallpaper.py` accept
-`--quality {fast,balanced,detailed}`, `--glyph-only`, and opt-in
-`--background-fill`.
+Three render presets control dynamic-range enhancement and matcher tuning.
+Still images default to `detailed` and videos to `balanced`. All presets use
+printable ASCII by default; `--graphics-glyphs` opts into the palettes below.
+`--background-fill` is a separate opt-in.
 
-| Preset | Glyph repertoire | Enhancement before matching | Background fill |
-| --- | --- | --- | --- |
-| `fast` | Printable ASCII | None | Off (opt in with `--background-fill`) |
-| `balanced` | ASCII + Unicode blocks/shades, box drawing, geometric shapes | Auto-levels + moderate unsharp mask | Off (opt in with `--background-fill`) |
-| `detailed` | Balanced repertoire + all 256 Braille patterns | Auto-levels + stronger unsharp mask | Off (opt in with `--background-fill`) |
+| Preset | Glyph repertoire with `--graphics-glyphs` | Enhancement before matching |
+| --- | --- | --- |
+| `fast` | Printable ASCII (unchanged) | None |
+| `balanced` | ASCII + Unicode blocks/shades, box drawing, geometric shapes | Auto-levels + moderate unsharp mask |
+| `detailed` | Balanced repertoire + all 256 Braille patterns | Auto-levels + stronger unsharp mask |
 
 Auto-levels stretch the source frame's dynamic range (luminance/highlights)
 deterministically before glyph selection; the unsharp mask restores local edge
@@ -40,10 +39,10 @@ Extended Unicode glyphs are included only when the active font rasterizes a
 distinct non-empty mask for them; symbols or boxes are never substituted across
 fonts. Braille patterns are synthesized from Unicode dot geometry, so they work
 even with fonts such as DejaVu Sans Mono that lack Braille coverage.
-Colored glyph ink on an empty background is the default. `--glyph-only` is
-kept as an explicit spelling of that default; `--background-fill` opts into
-painted cell backgrounds, which can be useful for high-key photographs but is a
-separate cache identity and changes the project's ink-only look.
+Colored printable text on a uniform background is the default. Legacy
+`--text-only` and `--glyph-only` commands are still accepted. `--background-fill`
+paints cell backgrounds, which can help with high-key photographs but uses a
+separate cache identity.
 
 Atlas and vector-ready mask data are cached by font file, font size,
 antialiasing, cell size, and candidate charset (preset). NumPy accelerates
@@ -59,7 +58,7 @@ enhancement.
 ```sh
 .venv/bin/python wallpaper.py samples/img2.jpg
 .venv/bin/python wallpaper.py samples/img2.jpg --quality detailed
-.venv/bin/python wallpaper.py samples/img2.jpg --glyph-only
+.venv/bin/python wallpaper.py samples/img2.jpg --quality detailed --graphics-glyphs
 .venv/bin/python wallpaper.py samples/vid1.mp4            # loops by default
 .venv/bin/python wallpaper.py samples/vid1.mp4 --quality balanced
 .venv/bin/python wallpaper.py samples/vid1.mp4 --no-loop   # play once
@@ -71,9 +70,8 @@ video looping stays opt-in with `--loop`). Wallpaper mode uses the automatic
 grid by default, supports manual `--width`, and contain-fits the rendered frame
 so the source aspect ratio is preserved. Explicit widths larger than the
 screen are honored and use the renderer's existing fit scale. Both commands
-accept `--quality` and `--text-only`. Text-only keeps the quality tuning but
-uses printable ASCII and no per-cell background rectangles. Video wallpaper
-uses the source timestamps rather than the still-image `--fps` flag. It also accepts
+accept `--quality` and `--graphics-glyphs`. Video wallpaper uses source
+timestamps rather than the still-image `--fps` flag. It also accepts
 `--font-size`, `--font-path`, `--color-mode`, `--background`, `--speed`, and
 the cache flags `--rebuild-cache`, `--live`, and `--clear-cache`; optional
 Gemini guidance needs both `--ai-guidance` and `GEMINI_API_KEY`. See
@@ -88,7 +86,7 @@ commands:
 
 ```sh
 .venv/bin/python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality detailed
-.venv/bin/python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality balanced --glyph-only
+.venv/bin/python benchmarks/compare_wallpaper_quality.py samples/img2.jpg --quality balanced --graphics-glyphs
 ```
 
 The comparison script refuses to overwrite files already in its output
@@ -142,9 +140,8 @@ compositor presentation. GPU utilization is not sampled.
 
 The table below is a historical baseline measured with the earlier
 ASCII-only atlas and no per-cell background fill, before render presets
-existed. Current `balanced`/`detailed` presets add extended or Braille
-candidates and background fitting, so rerun the command for comparable
-numbers instead of treating these as current defaults.
+existed. Current enhancement and optional graphics glyphs or background fill
+change the workload, so rerun the benchmark with the options you intend to use.
 
 | Mode | Grid | FPS | Dropped | Decode ms | Conversion ms | Direction ms | Flow ms | Glyph match ms | Color fit ms | Render ms | Total processing ms | Latency ms | CPU (% of one core) | Peak RSS MiB |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -174,8 +171,8 @@ claims.
 - Extended Unicode coverage depends on the selected font; Braille is synthesized. Glyphs
   the font does not support, or that rasterize to duplicate masks, are omitted;
   there is no fallback substitution across fonts.
-- `detailed` includes 256 Braille patterns and is intentionally the slowest
-  matcher. Live video may not sustain real-time playback at large grids; use
+- `--quality detailed --graphics-glyphs` enables 256 Braille patterns and is
+  the slowest palette. Live video may not sustain real-time playback at large grids; use
   `--quality balanced`, `--quality fast`, or a smaller `--width` when playback
   fluidity matters more than maximum detail.
 - Auto-levels and unsharp masking are deterministic visual enhancements. They
@@ -184,9 +181,9 @@ claims.
 - Per-cell background fill increases the amount of encoded raster detail.
   Lossless cache files may therefore grow, and `--glyph-only` produces a more
   compact, transparent-ink raster.
-- Cache version v4 includes the selected preset and background-fill mode.
-  Older entries aren’t reused after the ink-only matcher change; expect one
-  cache rebuild per selected variant after upgrading.
+- Cache version v4 includes the selected preset, palette, and background-fill
+  mode. The new text default can reuse a matching v4 `--text-only` cache;
+  `--graphics-glyphs` can reuse the corresponding v4 graphics cache.
 - The historical measurements above were recorded before presets and per-cell
   background fill. They remain useful baselines, not predictions for the new
   default configurations.

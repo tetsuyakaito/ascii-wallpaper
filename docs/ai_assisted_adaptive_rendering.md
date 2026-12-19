@@ -22,7 +22,7 @@ header; it is not written to the repository or included in error messages.
 ```sh
 # With GEMINI_API_KEY already set in your environment:
 .venv/bin/python preview.py samples/vid1.mp4 --width 80 --ai-guidance
-.venv/bin/python preview.py samples/vid1.mp4 --width 80 --quality balanced --glyph-only
+.venv/bin/python preview.py samples/vid1.mp4 --width 80 --quality balanced
 .venv/bin/python preview.py samples/vid1.mp4 --width 80 --no-ai-guidance
 .venv/bin/python wallpaper.py samples/img1.jpg --width 120 --quality detailed
 ```
@@ -30,10 +30,11 @@ header; it is not written to the repository or included in error messages.
 The first command illustrates an already-exported environment variable; do not
 put a real key in shell history or source control.
 
-Render presets and AI guidance are complementary. `--quality` selects the
-glyph repertoire, deterministic auto-levels/unsharp enhancement, and matcher
-tuning; ink-only rendering is the default and `--background-fill` opts into
-painted cell backgrounds. Gemini guidance only biases glyph choice and detail
+Render presets and AI guidance are complementary. `--quality` selects
+deterministic auto-levels/unsharp enhancement and matcher tuning. Printable
+ASCII is the default. `--graphics-glyphs` opts into a broader glyph repertoire;
+`--background-fill` opts into painted cell backgrounds. Gemini guidance only
+biases glyph choice and detail
 within that configured repertoire; it cannot override the preset or enable
 background fill. The selected preset and background-fill mode are part of the
 persistent video cache identity, so an AI-guided cache built under one preset

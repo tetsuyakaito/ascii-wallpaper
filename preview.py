@@ -78,7 +78,7 @@ def make_parser() -> argparse.ArgumentParser:
         "--quality", choices=QUALITY_CHOICES, default=None,
         help=(
             "Render quality preset (default: detailed for images, "
-            "balanced for video)"
+            "balanced for video); printable ASCII unless --graphics-glyphs is set"
         ),
     )
     parser.add_argument(
@@ -86,10 +86,13 @@ def make_parser() -> argparse.ArgumentParser:
     )
     render_style = parser.add_mutually_exclusive_group()
     render_style.add_argument(
-        "--text-only", action="store_true",
-        help="Use printable ASCII ink only, keeping the selected quality tuning.",
+        "--text-only", action="store_true", help=argparse.SUPPRESS,
     )
     render_style.add_argument(
+        "--graphics-glyphs", action="store_true",
+        help="Opt in to Unicode blocks/shades (balanced) or add Braille (detailed).",
+    )
+    parser.add_argument(
         "--background-fill", action="store_true",
         help="Opt in to painting fitted per-cell background rectangles",
     )
@@ -221,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
             glyph_only=arguments.glyph_only,
             background_fill=arguments.background_fill,
             text_only=arguments.text_only,
+            graphics_glyphs=arguments.graphics_glyphs,
         )
         renderer = PygameRenderer(
             RendererConfig(

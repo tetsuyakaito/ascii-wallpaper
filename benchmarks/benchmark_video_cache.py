@@ -6,7 +6,7 @@ Codec-only run (synthetic raster frames are generated before timing):
 Full decode/conversion/raster cache benchmark:
     .venv/bin/python benchmarks/benchmark_video_cache.py --source samples/vid1.mp4
     .venv/bin/python benchmarks/benchmark_video_cache.py --source samples/vid1.mp4 \
-        --quality detailed --glyph-only
+        --quality detailed --graphics-glyphs
 
 The real-source mode writes only under a temporary cache directory. It does
 not replace or clear a user's normal cache entries.
@@ -520,6 +520,7 @@ def benchmark_real_cache(
     persist_cache: bool,
     quality: str | None = None,
     glyph_only: bool = False,
+    graphics_glyphs: bool = False,
 ) -> dict[str, Any]:
     from converter import calculate_character_aspect_ratio
     from renderer import PygameRenderer, RendererConfig
@@ -532,7 +533,9 @@ def benchmark_real_cache(
     from video_source import VideoSource
     from wallpaper_quality import calculate_wallpaper_grid
 
-    preset = resolve_quality(quality, is_video=True, glyph_only=glyph_only)
+    preset = resolve_quality(
+        quality, is_video=True, glyph_only=glyph_only, graphics_glyphs=graphics_glyphs,
+    )
     memory = ProcessRSSMonitor()
     memory.start()
     renderer = PygameRenderer(RendererConfig(
@@ -676,6 +679,10 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--graphics-glyphs", action="store_true",
+        help="Use the opt-in Unicode block/Braille palette for --source.",
+    )
+    parser.add_argument(
         "--glyph-only", action="store_true",
         help="Disable per-cell background fill for --source cache generation",
     )
@@ -716,6 +723,7 @@ def main(argv: list[str] | None = None) -> int:
                 persist_cache=args.persist_cache,
                 quality=args.quality,
                 glyph_only=args.glyph_only,
+                graphics_glyphs=args.graphics_glyphs,
             )
         else:
             temporary, excerpt = make_source_excerpt(args.source, args.source_frames)
@@ -727,6 +735,7 @@ def main(argv: list[str] | None = None) -> int:
                     "cache_measurement": benchmark_real_cache(
                         excerpt, args.font_size, persist_cache=False,
                         quality=args.quality, glyph_only=args.glyph_only,
+                        graphics_glyphs=args.graphics_glyphs,
                     ),
                 }
             finally:

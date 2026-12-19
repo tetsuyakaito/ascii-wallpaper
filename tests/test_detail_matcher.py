@@ -477,10 +477,16 @@ def test_text_only_preserves_quality_but_excludes_graphics() -> None:
 
     detailed = resolve_quality("detailed")
     text = resolve_quality("detailed", text_only=True)
-    assert text == replace(
-        detailed, charset=PRINTABLE_ASCII, glyph_set="ascii", background_fill=False,
+    graphics = resolve_quality("detailed", graphics_glyphs=True)
+    assert text == detailed == replace(
+        graphics, charset=PRINTABLE_ASCII, glyph_set="ascii", background_fill=False,
     )
-    assert text.as_metadata() != detailed.as_metadata()
+    assert graphics == replace(PRESETS["detailed"], background_fill=False)
     assert "A" in text.charset and "█" not in text.charset and "⣿" not in text.charset
+    assert "█" in graphics.charset and "⣿" in graphics.charset
+    assert resolve_quality("detailed", background_fill=True).charset == PRINTABLE_ASCII
+    assert resolve_quality("detailed", graphics_glyphs=True, background_fill=True) == PRESETS["detailed"]
     with pytest.raises(ValueError, match="cannot paint"):
         resolve_quality("detailed", text_only=True, background_fill=True)
+    with pytest.raises(ValueError, match="cannot use graphics"):
+        resolve_quality("detailed", text_only=True, graphics_glyphs=True)

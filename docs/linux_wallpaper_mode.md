@@ -6,7 +6,7 @@ Run the dedicated `wallpaper.py` command from the project root:
 source .venv/bin/activate
 python wallpaper.py samples/img1.jpg
 python wallpaper.py samples/img1.jpg --quality detailed
-python wallpaper.py samples/img1.jpg --glyph-only
+python wallpaper.py samples/img1.jpg --quality detailed --graphics-glyphs
 python wallpaper.py samples/vid1.mp4            # loops by default
 python wallpaper.py samples/vid1.mp4 --no-loop   # play once
 python wallpaper.py samples/vid1.mp4 --quality balanced
@@ -70,21 +70,17 @@ visible. Pass `--width N` to override the automatic column count. The output
 is contain-fitted without cropping or distortion; empty margins show the
 configured background.
 
-Wallpaper mode uses the same render presets as preview: still images default
-to `detailed`, videos default to `balanced`, and `--quality
-{fast,balanced,detailed}` selects the glyph repertoire and enhancement.
-`fast` uses printable ASCII; `balanced` adds Unicode blocks/shades, box
-drawing, and geometric shapes; `detailed` adds all 256 Braille patterns and
-stronger unsharp masking. Extended Unicode glyphs are filtered to those the
-selected font can actually render; Braille patterns are synthesized from dot
-geometry and work even with fonts that lack Braille coverage.
+Wallpaper and preview default to printable ASCII text for all three presets.
+`--quality {fast,balanced,detailed}` controls enhancement. Still images default
+to `detailed` and videos to `balanced`. `--graphics-glyphs` enables Unicode
+blocks, shades, and line and geometric glyphs for `balanced`; `detailed` also
+adds Braille. The atlas skips unsupported or duplicate glyphs and generates
+Braille dot masks when the font does not supply them.
 
-By default only colored glyph ink is painted and the cell background stays
-empty against the configured wallpaper background. Cells matching that
-background can stay blank. `--background-fill` opts in to painted per-cell background
-rectangles (a separate cache identity), while `--glyph-only` is an explicit
-spelling of the default ink-only behavior. `--background` controls the surface
-color behind, and around, the glyphs.
+The canvas is black by default. `--background R,G,B` changes that one color;
+cells matching the canvas can stay blank. `--background-fill` separately opts
+into painted per-cell rectangles. Existing `--text-only` and `--glyph-only`
+commands remain accepted.
 
 Video benchmark results for the glyph-matching path and its 80-column
 trade-offs are documented in

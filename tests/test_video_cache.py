@@ -525,6 +525,16 @@ def test_cache_build_derives_render_preset_from_settings(
     assert seen["preset"] == preset
 
 
+def test_default_text_reuses_prior_text_cache_but_not_graphics(tmp_path, vfr_video) -> None:
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    default = resolve_quality("balanced", is_video=True)
+    previous_text = resolve_quality("balanced", is_video=True, text_only=True)
+    graphics = resolve_quality("balanced", is_video=True, graphics_glyphs=True)
+    assert graphics.as_metadata() == {**PRESETS["balanced"].as_metadata(), "background_fill": False}
+    keys = [cache.identify(vfr_video, _settings(preset)).key for preset in (default, previous_text, graphics)]
+    assert keys[0] == keys[1] != keys[2]
+
+
 def test_quality_presets_and_glyph_only_have_distinct_cache_keys(
     tmp_path: Path, vfr_video: Path
 ) -> None:

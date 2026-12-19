@@ -76,9 +76,9 @@ stale test count—run the command for the current checkout. `pytest` discovers
 
 ## Render quality presets
 
-Both `preview.py` and `wallpaper.py` accept `--quality {fast,balanced,detailed}`.
-Still images default to `detailed`; videos default to `balanced`, which is
-lighter than `detailed` but still slower than the old ASCII path.
+Both `preview.py` and `wallpaper.py` default to colored printable ASCII
+letters, digits, and symbols. `--quality {fast,balanced,detailed}` controls
+image processing; still images default to `detailed`, videos to `balanced`.
 
 ```sh
 .venv/bin/python preview.py samples/img1.jpg --quality detailed
@@ -87,25 +87,19 @@ lighter than `detailed` but still slower than the old ASCII path.
 .venv/bin/python wallpaper.py samples/vid1.mp4 --quality detailed --width 80
 ```
 
-- `fast`: printable ASCII, no tone/contrast enhancement.
-- `balanced`: extended Unicode (blocks, shades, box drawing, geometric
-  shapes) with automatic levels for wider dynamic range and moderate unsharp
-  masking.
-- `detailed`: ASCII plus extended Unicode and all 256 Braille patterns, with
-  automatic levels and stronger unsharp masking.
+- `fast`: no tone/contrast enhancement.
+- `balanced`: automatic levels and moderate sharpening.
+- `detailed`: automatic levels and stronger sharpening.
 
-By default only the colored glyphs are drawn; cell backgrounds stay empty and
-transparent to the configured background. Cells matching that background can
-stay blank; other tones are drawn with glyph ink. Pass `--background-fill` to opt in to painted per-cell background
-rectangles (a separate cache identity). Use `--text-only` for printable ASCII
-ink without Unicode block glyphs while keeping your selected quality tuning.
-Extended Unicode glyphs that
-the active font cannot rasterize distinctly are filtered; Braille patterns are
-synthesized from dot geometry and work even when the font lacks Braille glyphs.
-Detailed/Braille matching is slower than ASCII matching,
-especially for video; reduce `--width` or choose a lighter preset for smoother
-playback. Persistent video caches are versioned (v4); caches from earlier
-versions are rebuilt rather than reused. See
+Pass `--graphics-glyphs` if you want Unicode blocks, shades, and box drawing
+with `balanced`, or also Braille with `detailed`. Without that flag, both use
+the plain text palette. Existing `--text-only` commands still work.
+`--background R,G,B` sets one background color (black by default);
+`--background-fill` separately opts into filled rectangles for individual cells.
+
+Graphics glyphs are more expensive to match, especially in videos. Matching
+video caches are reusable; a different palette or background makes a different
+cache entry. See
 [`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for preset
 details, benchmarks, and limitations.
 

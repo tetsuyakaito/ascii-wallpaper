@@ -10,7 +10,7 @@ paths and also honor the same render presets and `--glyph-only` option.
 ```sh
 .venv/bin/python wallpaper.py samples/vid1.mp4
 .venv/bin/python wallpaper.py samples/vid1.mp4 --quality balanced
-.venv/bin/python wallpaper.py samples/vid1.mp4 --quality detailed --glyph-only
+.venv/bin/python wallpaper.py samples/vid1.mp4 --quality detailed --graphics-glyphs
 .venv/bin/python wallpaper.py samples/vid1.mp4 --rebuild-cache
 .venv/bin/python wallpaper.py samples/vid1.mp4 --live
 .venv/bin/python wallpaper.py samples/vid1.mp4 --clear-cache
@@ -21,7 +21,9 @@ existing GTK X11/Wayland wallpaper surface. A later launch reuses the file.
 `--rebuild-cache` makes a fresh version; `--live` bypasses the cache and uses
 the existing cell-frame playback path; `--clear-cache` removes generated
 entries for that source. `--width`, `--font-size`, `--font-path`, `--color-mode`,
-`--background`, `--quality`, and `--glyph-only` still apply. Video loops by
+`--background`, `--quality`, `--graphics-glyphs`, and `--background-fill`
+still apply. A matching prior `--text-only` cache is reusable with the default
+palette. Video loops by
 default; `--no-loop` plays once. Playback `--speed` and looping do not change
 raster pixels and therefore do not create duplicate cache entries.
 

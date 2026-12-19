@@ -58,6 +58,11 @@ def test_wallpaper_cli_exposes_quality_presets_and_glyph_only() -> None:
     defaults = parser.parse_args(["samples/img2.jpg"])
     assert defaults.quality is None
     assert defaults.glyph_only is False
+    assert defaults.graphics_glyphs is False
+    graphics = parser.parse_args(["samples/img2.jpg", "--graphics-glyphs", "--background-fill"])
+    assert graphics.graphics_glyphs and graphics.background_fill
+    with pytest.raises(SystemExit):
+        parser.parse_args(["samples/img2.jpg", "--text-only", "--graphics-glyphs"])
 
     args = parser.parse_args(
         ["samples/img2.jpg", "--quality", "fast", "--glyph-only"]
@@ -195,8 +200,9 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
     assert captured_settings["charset"] == video_preset.charset
 
 
+@pytest.mark.parametrize("graphics", [False, True])
 def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
-    monkeypatch, capsys
+    monkeypatch, capsys, graphics
 ) -> None:
     import cached_video_playback
     import video_source
@@ -287,13 +293,14 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
     monkeypatch.setattr(cached_video_playback, "CachedVideoPlayback", FakePlayback)
     monkeypatch.setattr(wallpaper, "make_guidance_worker", lambda **_kwargs: None)
 
-    args = make_parser().parse_args(
-        ["samples/vid1.mp4", "--quality", "detailed", "--glyph-only"]
-    )
-    preset = resolve_quality("detailed", is_video=True, glyph_only=True)
+    argv = ["samples/vid1.mp4", "--quality", "detailed", "--glyph-only"]
+    if graphics:
+        argv.append("--graphics-glyphs")
+    args = make_parser().parse_args(argv)
+    preset = resolve_quality("detailed", is_video=True, glyph_only=True, graphics_glyphs=graphics)
     renderer = Renderer()
 
-    result = wallpaper._run_cached_video(args, renderer, preset=preset)
+    result = wallpaper._run_cached_video(args, renderer)
 
     assert result.frames_rendered == 3
     assert renderer.calibrated_charsets == [preset.charset]
@@ -303,7 +310,7 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
     assert captured["build_kwargs"]["render_preset"] == preset
     assert captured["build_args"][4].charset == preset.charset
     assert Cache.instances[0].identities[0]["render"]["background_fill"] is False
-    assert "Calibrated 1 braille glyphs" in capsys.readouterr().out
+    assert f"Calibrated 1 {preset.glyph_set} glyphs" in capsys.readouterr().out
 
 
 def test_video_cache_identity_includes_quality_and_glyph_only(tmp_path) -> None:
@@ -794,8 +801,9 @@ class _FakeStaticRenderer:
         self.closed = True
 
 
+@pytest.mark.parametrize("graphics", [False, True])
 def test_static_wallpaper_uses_preset_atlas_and_realtime_preview_presents_background(
-    monkeypatch, tmp_path, capsys
+    monkeypatch, tmp_path, capsys, graphics
 ) -> None:
     from PIL import Image
 
@@ -829,11 +837,12 @@ def test_static_wallpaper_uses_preset_atlas_and_realtime_preview_presents_backgr
     monkeypatch.setattr(wallpaper, "build_animation_engine", build_engine)
     monkeypatch.setattr(wallpaper, "make_guidance_worker", lambda **_kwargs: None)
 
-    assert wallpaper_main(
-        [str(image_path), "--quality", "detailed", "--no-ai-guidance"]
-    ) == 0
+    args = [str(image_path), "--quality", "detailed", "--no-ai-guidance"]
+    if graphics:
+        args.append("--graphics-glyphs")
+    assert wallpaper_main(args) == 0
 
-    preset = resolve_quality("detailed", is_video=False)
+    preset = resolve_quality("detailed", is_video=False, graphics_glyphs=graphics)
     assert rendered.calibrated_charsets == [preset.charset]
     assert captured["build_kwargs"]["render_preset"] == preset
     assert captured["build_kwargs"]["charset"] == atlas.charset
@@ -844,8 +853,8 @@ def test_static_wallpaper_uses_preset_atlas_and_realtime_preview_presents_backgr
     assert rendered.frames[0][0].cells[0][0].background == (10, 20, 30)
     assert rendered.closed is True
     output = capsys.readouterr().out
-    assert "Render quality: detailed (glyph set: braille; background fill: off)." in output
-    assert "Font-calibrated braille atlas: 2 glyphs" in output
+    assert f"Render quality: detailed (glyph set: {preset.glyph_set}; background fill: off)." in output
+    assert f"Font-calibrated {preset.glyph_set} atlas: 2 glyphs" in output
 
 
 def test_static_wallpaper_glyph_only_disables_background_fill(
