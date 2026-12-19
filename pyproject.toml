@@ -1,0 +1,65 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ascii-wallpaper"
+version = "0.1.0"
+description = "Render still images and videos as animated ASCII in a pygame window or Linux desktop wallpaper."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pygame-ce==2.5.8",
+    "Pillow==13.0.0",
+    "av==19.1.0",
+    "numpy>=1.26,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+flow = [
+    "opencv-python-headless==4.14.0.94",
+]
+
+[project.scripts]
+ascii-preview = "preview:main"
+ascii-wallpaper = "wallpaper:main"
+
+[tool.setuptools]
+# The project is a set of flat modules at the repository root, not a package.
+py-modules = [
+    "ai_guidance",
+    "animation",
+    "cached_video_playback",
+    "cli_utils",
+    "color_utils",
+    "converter",
+    "glyph_matching",
+    "preview",
+    "quick_video",
+    "render_presets",
+    "renderer",
+    "scene_guidance",
+    "sharp_video",
+    "video_analysis",
+    "video_cache",
+    "video_playback",
+    "video_source",
+    "wallpaper",
+    "wallpaper_display",
+    "wallpaper_quality",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+extend-exclude = [".venv", "output", "samples"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F"]

@@ -598,7 +598,7 @@ python preview.py samples/img1.jpg
 Add video invocation:
 
 ``` bash
-python preview.py samples/video.mp4
+python preview.py samples/vid1.mp4
 ```
 
 Potential video options include: - ASCII width/resolution. -
@@ -784,3 +784,445 @@ exists. - Any mismatch with this handover. - A proposed next small step.
 Then stop and ask the user before editing anything.
 
 **Do not implement audio. Do not modify code during the first audit.**
+
+------------------------------------------------------------------------
+
+## 15. Living-ASCII-inspired video rendering (2026-12-13)
+
+Implementation is on branch `feature/living-ascii-video-rendering` and adapts
+ideas from upstream `yusen-dev/living-ascii` commit
+`510bd644e88d37a40a0143e8c926ad989f60da32`.
+
+The video-only path computes low-resolution structure tensors and doubled-angle
+cell directions, chooses glyphs calibrated against the active Pygame font,
+optionally stabilizes choices with low-resolution OpenCV Farneback optical
+flow, and applies a measured-coverage per-cell colour solve. Flow is optional
+and video state is isolated in `VideoFrameAnalyzer`; image mode and
+`AnimationEngine` behavior remain as before. See
+`docs/living_ascii_video_rendering.md` for algorithms, dependency setup,
+measurements, visual comparisons, commands, and limitations. Upstream credit
+and MIT license text are in `THIRD_PARTY_NOTICES.md`.
+
+Optional flow dependency is in `requirements-optical-flow.txt`; it is not part
+of core `requirements.txt`. Without OpenCV, Pillow/Python direction analysis
+remains available and optical-flow stabilization is skipped.
+
+Same-frame comparison for `samples/vid1.mp4`, frame 30 (PTS 1.0s), 80×24 cells,
+truecolor, measured mean absolute RGB error 142.9 (prior renderer) versus 11.7
+(Living-ASCII colour solve); 256-colour mode measured 16.8. Truecolor and
+palette comparisons are saved at `output/living_ascii_video/vid1/` and
+`output/living_ascii_video/vid1_256/`.
+
+The full project test suite passed with 153 tests after this phase.
+
+The timed benchmark at 720×408, width 80, 30 frames measured 13.20 FPS with
+the enhanced path (38 dropped frames, 90.6ms mean latency); the same-run
+existing-path baseline measured 29.30 FPS (1 drop, 44.1ms latency). Direction
+analysis averaged 27.0ms, flow 7.5ms, rendering 11.8ms, and full frame
+processing 67.0ms. Peak RSS was 182.6 MiB and Python traced memory was 8.5 MiB.
+At width 120 on the historical `vid2` sample (736×414; not present in the
+current `samples/` directory), 15 requested frames measured 6.98 FPS, 47 drops,
+and 157.3ms latency; direction analysis averaged 52.0ms.
+Python allocation tracing runs outside timed playback. Re-run
+`python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30`
+after code or dependency changes; do not compare that baseline directly with
+the older traced run documented in `docs/video_support.md`.
+
+------------------------------------------------------------------------
+
+## 16. Minimal Linux wallpaper display mode (2026-12-13)
+
+Implementation is on branch `feature/linux-wallpaper-display`. Use the
+dedicated `wallpaper.py` command, leaving `preview.py` behavior unchanged:
+
+```sh
+source .venv/bin/activate
+python wallpaper.py samples/img1.jpg
+python wallpaper.py samples/vid1.mp4 --width 80 --loop
+```
+
+Ctrl+C in the launching terminal stops the wallpaper cleanly. The background
+surface is keyboard and pointer input transparent. Wayland uses GTK Layer
+Shell's bottom layer so the ASCII wallpaper overlays the compositor wallpaper
+while remaining below normal windows. It refuses to start if the compositor
+does not support `wlr-layer-shell`; it does not substitute fullscreen preview. X11 uses
+a borderless GTK desktop-type window with EWMH keep-below and sticky hints.
+GTK 3 and PyGObject are optional host integration requirements; GTK Layer Shell
+is additionally required on Wayland. Core `requirements.txt` is unchanged.
+Wallpaper output is automatically sized from display/font/source geometry and
+contain-fitted with centered, aspect-preserving scaling; the full source
+remains visible without cropping. (Earlier cover scaling was removed in the
+Full HD quality phase; see Section 18.)
+Wallpaper video colors foreground glyph ink only and leaves the rest of each
+cell transparent to the configured background. The existing preview keeps its
+prior per-cell color reconstruction behavior.
+
+The current Niri 26.04 Wayland session was exercised. `niri msg layers` listed
+namespace `ascii-wallpaper` under Bottom; a desktop screenshot showed the
+ASCII image, and a temporary Kitty window accepted input while wallpaper mode
+was active. A video run at width 80 on the 1707×1067 logical output rendered
+142 frames at 5.3 FPS and dropped 670 overdue frames in about 27 seconds
+(measured during the earlier cover-scaled phase). See
+`docs/linux_wallpaper_mode.md` for support details and limits. The X11 path and
+other compositors were not available for live testing in this session.
+
+Video wallpaper loops by default (`--no-loop` plays once), and supports
+`--rebuild-cache`, `--live`, `--clear-cache`, and `--no-ai-guidance`; see
+Section 19 and `docs/persistent_video_cache.md`.
+
+------------------------------------------------------------------------
+
+## 17. Optional AI-assisted adaptive rendering (2026-12-15)
+
+Implementation is on branch `feature/ai-assisted-adaptive-rendering`.
+`GEMINI_API_KEY` enables the optional Gemini provider automatically, per the
+user's preference; `--no-ai-guidance` disables it. When enabled, sampled frames
+are sent to Google's API and the CLI prints a notice. With no key, normal image,
+video, and wallpaper behavior remains in use. The provider uses Python's
+standard-library HTTPS client; core requirements are unchanged. The model is
+overridable with `GEMINI_MODEL`, default `gemini-3.5-flash-lite` (the live
+checks below explicitly used `gemini-3.8-flash`, not the default).
+
+`scene_guidance.py` validates compact region metadata and rasterizes overlapping
+normalized polygons to output-cell importance/detail maps. `ai_guidance.py`
+contains the Gemini structured-output client, a one-worker latest-request queue,
+and a static-image source adapter. Video uses the existing optical-flow field to
+warp guidance and the existing scene-cut checks; it does not use
+`AnimationEngine`. If the API fails, the response is stale, or video lacks the
+existing flow dependency, rendering continues without AI guidance. Still-image
+analysis is asynchronous and guided subject regions reduce animation strength
+only after a valid result arrives; the existing animation clock/configuration
+is kept.
+
+Tests are in `tests/test_ai_guidance.py` and additions to `tests/test_video.py`.
+The full suite passed with **186 tests**. Before/after renders using local,
+hand-labelled fixture masks are under `output/ai_assisted_adaptive/`; these test
+how guidance affects the renderer and do not establish Gemini segmentation
+quality. On
+`vid1.mp4` frame 30 and the historical `vid2` sample's frame 30 (outputs remain
+under `output/ai_assisted_adaptive/vid2_frame0030/`; the sample itself is not in
+the current `samples/` directory), fixture guidance changed 318/1,920 and
+185/1,920 glyphs and lowered measured mean RGB error from 11.731 to 11.587 and
+11.982 to 11.822, respectively. On the two still samples the measured RGB error
+did not change.
+
+The `--fixture-ai-guidance` video benchmark makes no network requests. The
+latest 720×408, width-80, 30-frame run measured 30.47 FPS, zero drops, and
+15.0ms latency for baseline; 29.71 FPS, one drop, and 38.2ms latency for the
+enhanced renderer; and 28.52 FPS, one drop, 47.7ms latency, 28.0ms processing,
+and 85.2% CPU for fixture guidance. Its 0.09ms provider timing is a local
+fixture, not Gemini latency. Process RSS was a 334.9MiB high-water mark across
+sequential modes, and Python-traced peak was 8.97MiB. The sampled NVIDIA GPU
+reported 0% use and 27/8151MiB global VRAM; this is not process-attributed
+usage. Run
+`python benchmarks/benchmark_video.py samples/vid1.mp4 --width 80 --frames 30 --fixture-ai-guidance`
+for a local repeat, or add `--ai-guidance` only when intentionally sending
+frames to Gemini. See `docs/ai_assisted_adaptive_rendering.md` for behavior,
+privacy, model setup, measured results, commands, and limitations.
+
+A live single-image request using `gemini-3.8-flash` returned three regions for
+`img1.jpg`; the render changed 414 glyphs and RGB error moved from 10.747 to
+10.575 versus enhanced output. The comparison is
+`output/ai_assisted_live/img1/comparison.png`; inspection showed a small visual
+change, not a decisive improvement. The subsequent live video request returned
+HTTP 503 after 4.03s and applied no guidance; its benchmark and fallback results
+are recorded in `output/ai_assisted_live/video_benchmark.json`. Sampled frames
+were transmitted for these live checks. The supplied key is not stored in the
+repository; revoke/rotate it because it was shared in chat.
+
+For the video-only follow-up, `vid1.mp4` frame 30 (PTS 1.0s; current input
+736×414) was rendered at width 80/font size 16 with AI off, then with live
+`gemini-3.8-flash` guidance. The model returned three regions and changed 194
+glyphs; mean RGB error was 11.982 without guidance and 11.805 with it. Visual
+inspection found subtle glyph changes, not a decisive recognizability gain.
+The side-by-side is `output/video_wallpaper_ai_comparison/no_ai_vs_gemini.png`.
+
+Separate 300-frame playback benchmarks measured 30.00 FPS, 5 drops, 41.3ms
+latency without AI. The AI-enabled run measured 21.41 FPS, 133 drops, 61.3ms,
+but the asynchronous Gemini request returned HTTP 503 after about 8 seconds and
+applied zero guidance updates. This is the failed-request fallback path, not
+successful AI-guided playback. Reports are
+`output/video_wallpaper_ai_comparison/playback_no_ai_300.json` and
+`output/video_wallpaper_ai_comparison/playback_with_ai_extended.json`.
+
+------------------------------------------------------------------------
+
+## 18. Native Full HD wallpaper quality (2026-12-15)
+
+Implementation is on branch `feature/wallpaper-1080p-visual-quality`, based on
+the verified `feature/ai-assisted-adaptive-rendering` branch. Wallpaper mode
+now defaults to a display/font/source-aspect-derived grid; `--width` remains a
+manual override. The preview command and its default width are unchanged.
+
+`glyph_matching.py` rasterizes printable ASCII with the active font and
+antialias setting, filters unsupported and duplicate masks, orders candidates
+by measured coverage, and caches per-font atlases and NumPy-ready masks. Image
+mode matches its base cells before passing them to the existing
+`AnimationEngine`. Video mode ranks those same glyph masks after its existing
+direction and optical-flow analysis; it sends matched cells directly to the
+renderer and still does not use `AnimationEngine`. The matcher ranks all
+candidate masks at half-cell resolution, then fits the chosen glyph's RGB
+against the full-resolution cell. The configured cell background remains
+transparent. `wallpaper_display.py` uses contain scaling, avoiding crop and
+distortion when the cell grid and display differ slightly in aspect ratio.
+No core dependency was added; NumPy acceleration is optional and the Pillow
+fallback remains available.
+
+The user selected `samples/img2.jpg` (pink cat) as the visual reference. With
+DejaVu Sans Mono 16 px (10×19 cell metrics) on a 1920×1080 output, the previous
+80×91 render and updated 49×56 render were compared with the same font,
+background, truecolor mode, source and animation timestamp. Mean absolute RGB
+error versus a contained source panel measured 6.96 before and 6.25 after
+(about 10.2% lower). Inspected output remains recognizable and shows more
+localized fur/face structure. Images and metrics are under
+`output/wallpaper_1080p_quality/after_optimizations/`; the script is
+`benchmarks/compare_wallpaper_quality.py`.
+
+The warmed 30-frame `samples/vid1.mp4` benchmark at 1920×1080 measured 30.42 FPS
+with 0 drops for legacy width 80, 30.01 FPS with 1 drop for Living-ASCII width
+80, and 2.65 FPS with 298 drops for the automatic 190×56 glyph-atlas path.
+For the automatic path, mean decode was 0.61 ms, conversion including matching
+283.59 ms, direction analysis 41.38 ms, optical flow 3.52 ms, glyph matching
+148.35 ms, foreground-color reconstruction 89.08 ms, rendering 24.95 ms, total
+measured frame processing 353.44 ms, playback latency 387.06 ms, process CPU
+use 793.6% of one core, and isolated-process peak RSS 202.2 MiB. CPU above 100%
+reflects multiple active threads. It does not sustain real-time playback; glyph
+matching, color fitting and direction analysis are the main bottlenecks. The
+player preserves source timestamps and drops overdue frames rather than
+buffering them. JSON/CSV results are in
+`output/wallpaper_1080p_quality/video_benchmark_30frames.*`; repeat with
+`benchmarks/benchmark_wallpaper_video_fhd.py`. GPU utilization was not sampled.
+
+The full suite after this phase passed **201 tests**. See
+`docs/wallpaper_1080p_quality.md` for usage, commands, visual files, exact
+measurements, and limitations.
+
+------------------------------------------------------------------------
+
+## 19. Persistent pre-rendered video playback (2026-12-15)
+
+Video inputs default to a persistent, lossless RGB H.264 Matroska cache;
+`--rebuild-cache`, `--live`, and `--clear-cache` are available. Video playback
+loops by default; `--no-loop` plays once. Static image playback remains on its
+existing animation path. A cache hit decodes cached `.mkv` frames
+incrementally, bypassing glyph calibration, conversion, direction analysis,
+color fitting, and Gemini worker creation. Optional Gemini guidance is sampled
+only during cache generation when the existing key-based opt-in is enabled.
+
+Codec comparison on 90 actual 1920×1080 frames showed lossless H.264 RGB/MKV
+at 20,873,928 bytes, versus PNG/AVI at 148,486,610 bytes. Both preserved RGB
+pixels and source timestamps exactly; H.264 RGB was about 86% smaller and
+encoded about four times faster. The new cache uses CRF 0 and `ultrafast`.
+
+The per-cell path now skips a redundant brightness/color conversion before
+font-atlas matching, and selected-cell color fitting is vectorized. On the same
+30-frame Full HD excerpt at the automatic 190×56 grid, generation fell from
+14.53 s to 10.24 s (30% faster); output size fell from 49,404,392 to 11,342,207
+bytes (77% smaller). The old and new generated raster pixels were identical.
+The complete optimized 393-frame generation and cache size have not yet been
+measured. Manual `--width 700` creates about 13.6× the automatic grid's cells
+and remains much slower; omitting `--width` uses the active font/display grid.
+
+PNG/AVI caches are no longer opened or converted automatically. On a current
+MKV cache miss, render from the source video once. Use `--clear-cache` with
+the source video to reclaim old AVI files and any unneeded MKV variants.
+Benchmarks and first-frame
+comparison are under `output/video_cache/optimization/`; the actual-cache
+codec comparison report is `output/video_cache/optimization/codec_comparison.json`.
+See `docs/persistent_video_cache.md` for measurements and limitations.
+
+------------------------------------------------------------------------
+
+## 20. Packaging, tests, and known limitations / audit follow-ups (2026-12-16)
+
+- Packaging/dev UX: `pyproject.toml` declares project metadata, a flat-module
+  setuptools layout, `pythonpath = ["."]`/`testpaths = ["tests"]` pytest
+  settings, basic Ruff settings, and optional `dev`/`flow` extras.
+  `requirements-dev.txt` adds only `pytest`; `requirements.txt` remains the
+  core dependency list (`pygame-ce`, `Pillow`, `av`, no audio). `.github/workflows/ci.yml`
+  runs pytest on Python 3.14 with dummy SDL drivers. `run_preview.sh` verifies
+  `pygame`, `PIL`, and `av`, and works from Bash, Zsh, and Fish. The legacy
+  `run_preview.fish` command forwards to it.
+- Test counts: the counts in Sections 3, 15, 17, and 18 are historical
+  per-phase snapshots. On 2026-12-16, before this audit wave, the baseline was
+  214 passing tests with dummy SDL environment variables. After the audit
+  fixes and regression tests, 325 tests pass without dummy SDL env vars. Run
+  `.venv/bin/python -m pytest -q` from the repository root (headless runs can
+  set `SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy`).
+- Missing historical sample: the `vid2` sample referenced by earlier
+  measurements is not present in the current `samples/` directory; those
+  results and saved outputs are preserved as historical records. Current
+  tracked samples are `samples/9.mp4`, `samples/img1.jpg`, `samples/img2.jpg`,
+  `samples/vid1.mp4`, `samples/vid3.mp4`, and `samples/vid7.mp4`; large local
+  videos `samples/vid4.mp4`, `vid5.mp4`, `vid6.mp4`, and `vid8.mp4` remain on
+  disk but are ignored/untracked. Benchmark comparison defaults point at
+  existing tracked samples and fail clearly (or skip missing default
+  candidates) rather than crashing on absent paths.
+- Generated artifacts and repository size: `output/` (about 33 MiB of
+  historical artifacts) and the large local sample videos are ignored and
+  untracked from HEAD while files remain on disk; earlier commits retain the
+  historical artifacts. Removing them from tracking does not shrink existing
+  Git history unless history is rewritten. Large samples could alternatively
+  be moved to external storage/Git LFS.
+- Documentation paths: benchmark/comparison commands in docs write new reports
+  to `/tmp` or a separate `output/` run directory by default so tracked
+  historical reports are not overwritten. Earlier docs references to the old
+  actual-cache comparison filename, the missing `vid2` sample, cover scaling,
+  and non-existent video sample examples were corrected or labelled historical.
+- Model default vs tested model: the code default is `gemini-3.5-flash-lite`;
+  live checks documented in Section 17 overrode `GEMINI_MODEL` to
+  `gemini-3.8-flash`. They validate the override path, not the default model.
+  Default-model behavior against the live API remains unverified here.
+- Environment limits: GTK Wayland/X11 wallpaper surfaces, compositor
+  presentation latency, and live AI model quotas/quality were not exercisable
+  headlessly; existing live observations are single-session/single-sample
+  evidence. Audio remains explicitly excluded.
+
+## 21. Audit fix wave (2026-12-16)
+
+- Pygame initialization now starts only display/font subsystems, never audio;
+  real-Pygame lifecycle tests pass without `SDL_AUDIODRIVER=dummy`, and the old
+  shutdown hang is gone. Glyph surfaces are cached by glyph mask and tinted per
+  color, with cached 256-color quantization; `PygameRenderer.render_frame_rgb`
+  provides a public offscreen RGB capture path.
+- AI guidance now affects the calibrated glyph matcher (`guidance_grid` detail
+  and glyph-family bias in NumPy and fallback paths); guided static images
+  reuse base cells through `AnimationEngine.with_config`/`with_strength_map`
+  without re-converting or changing charset. Scene guidance rasterization/warp
+  are vectorized/bbox-limited, density order uses measured coverage, and
+  worker/model/timeout validation was hardened.
+- Wallpaper live video takes the direct atlas path (no dead directional-profile
+  pass), palette coverage mismatch and blank `GEMINI_MODEL` fallback are fixed,
+  cache locking/atomic open/repack validation/encoder probe fallback were
+  hardened, forced rebuild failures preserve the prior valid cache, and
+  wallpaper display cleanup uses the public capture API.
+- Packaging/docs/CI, `.gitignore`, and wrappers were cleaned up; generated
+  `output/` and large sample videos are untracked local artifacts. See
+  `pyproject.toml`, `requirements-dev.txt`, `.github/workflows/ci.yml`, and
+  `docs/` for updated usage and limitations. Verification: 325 tests pass,
+  `compileall`/`git diff --check` clean, and short FHD/cache benchmarks ran
+  end-to-end.
+
+------------------------------------------------------------------------
+
+## 22. Detailed render presets, extended glyphs, and per-cell backgrounds (2026-12-16)
+
+This wave adds `render_presets.py`, a deterministic quality-profile module shared
+by preview, wallpaper, glyph matching, and persistent video-cache identity. It
+does not replace the existing converter/AnimationEngine paths; it selects the
+glyph repertoire, optional tone enhancement, matcher tuning, and per-cell
+background behavior for the atlas matcher.
+
+### Presets and CLI
+
+- `fast`: printable ASCII, no auto-levels/unsharp enhancement.
+- `balanced`: printable ASCII plus Unicode blocks/shades, box drawing, and
+  geometric shapes; automatic levels plus moderate unsharp masking.
+- `detailed`: the balanced repertoire plus all 256 Braille patterns;
+  automatic levels plus stronger unsharp masking.
+- `preview.py` and `wallpaper.py` both accept
+  `--quality {fast,balanced,detailed}`, `--glyph-only`, and opt-in
+  `--background-fill`.
+- With no explicit `--quality`, still images default to `detailed` and video
+  inputs default to `balanced`. `resolve_quality(quality, is_video=...,
+  glyph_only=..., background_fill=...)` is the single validation/default path.
+- Colored glyph ink on an empty cell background is the default.
+  `--glyph-only` spells that default explicitly; `--background-fill` opts into
+  painted per-cell rectangles.
+- Braille characters are synthesized from Unicode dot geometry, so they work
+  even with fonts (including DejaVu Sans Mono) that lack Braille coverage.
+  Other extended glyphs that are unsupported or rasterize to identical masks
+  are filtered during atlas calibration; no cross-font symbol substitution is
+  attempted.
+
+### Matcher and rendering behavior
+
+- The atlas matcher fits a source-derived per-cell background color and a
+  foreground/ink color, rather than fitting foreground only against the fixed
+  background.
+- Flat regions prefer a blank cell instead of a dense glyph, reducing
+  unnecessary ink in skies, walls, and other smooth areas. The estimated
+  background is used internally for glyph choice even when it is not painted.
+- By default cell backgrounds remain empty; `--background-fill` opts into
+  painting the fitted background rectangles beneath glyphs. Monochrome
+  rendering keeps the fixed-background legacy path.
+- `enhance_image` applies the preset's deterministic `ImageOps.autocontrast` and
+  `ImageFilter.UnsharpMask` before matching. It changes rendered appearance, not
+  the source file.
+- Still-image animation propagates the fitted cell background through animated
+  glyphs so the background does not blink or disappear during effects.
+- The public integration points are `build_animation_engine(..., render_preset=...)`,
+  `match_image_cells(..., preset=..., background_fill=...)`, and
+  `VideoPlayback`/`VideoFrameAnalyzer(..., render_preset=...)`.
+
+### Persistent cache and packaging
+
+- `CACHE_ALGORITHM_VERSION` is now `wallpaper-ascii-raster-v3`; the matcher
+  identity is `font-atlas-pixel-and-direction-v3`. Cache
+  identity includes the selected preset metadata
+  (including glyph set and background-fill mode) in addition to source hash,
+  font, grid, color, fit, flow/AI settings, and algorithm versions.
+- v2 and older caches do not alias v3 output. Rebuild older caches from source;
+  `--clear-cache` / `--rebuild-cache` remain available. Expect one build per
+  preset/background-fill variant.
+- `pyproject.toml` adds `render_presets` to the flat `py-modules` list. Core
+  dependencies are unchanged: `pygame-ce`, `Pillow`, and `av`. Presets and
+  enhancement use Pillow only; no new dependency was added.
+
+### Documentation and benchmarks
+
+- Updated `README.md`, `docs/wallpaper_1080p_quality.md`,
+  `docs/linux_wallpaper_mode.md`, `docs/persistent_video_cache.md`, and
+  `docs/ai_assisted_adaptive_rendering.md` with preset usage, dynamic-range and
+  background-fill behavior, extended-glyph font filtering, video-performance
+  guidance, and v3 cache rebuild notes. Historical measurements and sections
+  1–21 above are preserved as historical baselines, not rewritten as current
+  preset results.
+- `benchmarks/compare_wallpaper_quality.py` now accepts `--quality` and
+  `--glyph-only`, renders the automatic grid with `build_animation_engine` and
+  `render_frame_rgb` (public APIs), reports preset/background-fill metadata, and
+  uses `renderer.font_path` instead of a private attribute. The legacy 80-column
+  panel remains an unpreset ASCII baseline for comparison.
+- `benchmarks/benchmark_wallpaper_video_fhd.py` accepts `--quality`/`--glyph-only`
+  for its automatic-atlas mode, passes the preset to `VideoPlayback` and
+  `VideoFrameAnalyzer`, records preset metadata, and leaves legacy/enhanced
+  80-column modes on their historical paths.
+- `benchmarks/benchmark_video_cache.py` accepts `--quality`/`--glyph-only` for
+  real-source cache generation, calibrates the preset atlas, includes preset
+  metadata in `make_render_settings`, passes `render_preset` to
+  `build_pre_rendered_video`, and reports the selected profile.
+- Default benchmark/comparison outputs remain isolated under `output/` or
+  `/tmp`; tracked historical reports are not overwritten.
+
+### Limitations
+
+- Extended Unicode blocks/box/geometric glyphs need font support and may be
+  filtered. Braille patterns are synthesized from dot geometry and do not
+  require font support. Glyph counts printed by the CLI reflect the calibrated
+  atlas rather than the requested charset size.
+- Detailed/Braille matching and per-cell background fitting are slower than the
+  earlier ASCII-only path, especially for live video. Use `balanced`/`fast`, a
+  smaller `--width`, or the persistent cache for smoother playback.
+- Opt-in per-cell backgrounds increase raster color detail and can increase
+  lossless cache size; the default is ink-only glyph rendering.
+- Preset or background-fill changes require a new cache identity and therefore
+  a rebuild.
+
+### Verification
+
+The baseline before this wave was 325 passing tests; after the preset/matcher/
+Braille/renderer/cache integration, the suite passes **398 tests** without
+dummy SDL environment variables. Run `.venv/bin/python -m pytest -q` for the
+current checkout (headless runs may set `SDL_AUDIODRIVER=dummy
+SDL_VIDEODRIVER=dummy`). `compileall` and `git diff --check` are clean, and
+`pyproject.toml` registers `render_presets`.
+
+The default output is colored glyph ink on an empty background. On the attached
+700×611 bright-hair reference image at 160 columns, the old ASCII atlas produced
+52.5% `@` glyphs; the detailed glyph-only preset produced 0% `@` with the hair
+silhouette/spikes visible and no painted cell backgrounds (92.8% blank cells).
+The optional `--background-fill` variant instead renders a colored low-frequency
+background and measured mean absolute RGB error about 18.3 versus the source
+(old ASCII atlas: about 121.6). Artifacts are in
+`output/wallpaper_detail_quality/final/` (local, gitignored), including
+`goku_detailed_glyph_only.png` and `source_vs_glyph_only.png`.

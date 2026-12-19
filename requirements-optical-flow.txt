@@ -1,0 +1,2 @@
+# Optional inter-frame stabilization; the direction-aware renderer works without it.
+opencv-python-headless==4.14.0.94

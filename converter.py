@@ -15,6 +15,12 @@ from typing import Literal, Mapping, Sequence
 
 from PIL import Image, UnidentifiedImageError
 
+from color_utils import (
+    rgb_to_xterm256 as rgb_to_xterm256,  # re-exported public helper
+    validate_rgb_color,
+    xterm256_color_index,
+)
+
 
 DEFAULT_CHARSET = "@#%*+=-:. "
 DEFAULT_CHAR_ASPECT_RATIO = 0.5
@@ -30,6 +36,7 @@ class RenderedCell:
     red: int
     green: int
     blue: int
+    background: tuple[int, int, int] | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -40,10 +47,23 @@ class RenderedCell:
             raise ValueError("A rendered cell must contain one printable character.")
         channels = (self.red, self.green, self.blue)
         if any(
-            not isinstance(channel, int) or not 0 <= channel <= 255
+            not isinstance(channel, int)
+            or isinstance(channel, bool)
+            or not 0 <= channel <= 255
             for channel in channels
         ):
             raise ValueError("Rendered cell RGB channels must be integers from 0 to 255.")
+        if self.background is not None and (
+            not isinstance(self.background, tuple)
+            or len(self.background) != 3
+            or any(
+                not isinstance(channel, int)
+                or isinstance(channel, bool)
+                or not 0 <= channel <= 255
+                for channel in self.background
+            )
+        ):
+            raise ValueError("Rendered cell background must be an RGB tuple or None.")
 
 
 def _validate_charset(charset: str) -> None:
@@ -60,15 +80,34 @@ def _validate_charset(charset: str) -> None:
         raise ValueError("The character palette cannot contain duplicate characters.")
 
 
+def _is_finite_number(value: object) -> bool:
+    """Return whether ``value`` is a finite int/float (booleans excluded)."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def _validate_finite_value(value: float, name: str) -> float:
+    """Validate that a numeric parameter is finite and return it as a float."""
+    if not _is_finite_number(value):
+        if isinstance(value, float) and math.isnan(value):
+            raise ValueError(f"{name} must be a number, not NaN.")
+        raise ValueError(f"{name} must be a finite number.")
+    return float(value)
+
+
 def _validate_positive_finite(value: float, name: str) -> None:
     """Validate a parameter that must be a finite number greater than zero."""
-    if not math.isfinite(value) or value <= 0:
+    if not _is_finite_number(value) or value <= 0:
         raise ValueError(f"{name} must be a finite number greater than zero.")
 
 
 def _validate_adjustment(value: float, name: str) -> None:
     """Validate an adjustment factor that must be finite and nonnegative."""
-    if not math.isfinite(value) or value < 0:
+    if not _is_finite_number(value) or value < 0:
         raise ValueError(f"{name} must be a finite number greater than or equal to zero.")
 
 
@@ -102,6 +141,10 @@ def load_image(image_path: str | Path) -> Image.Image:
         raise ValueError(
             f"Unsupported or unrecognized image format: {path}"
         ) from None
+    except Image.DecompressionBombError:
+        raise ValueError(
+            f"Image is too large to safely decode (decompression bomb protection): {path}"
+        ) from None
     except OSError:
         raise ValueError(f"Could not read image (it may be corrupted): {path}") from None
 
@@ -118,7 +161,14 @@ def calculate_output_dimensions(
     row count follows ``width * (source height / source width) * aspect`` and
     is rounded to the nearest whole row, with a minimum of one.
     """
-    if original_width <= 0 or original_height <= 0:
+    if (
+        not isinstance(original_width, int)
+        or isinstance(original_width, bool)
+        or not isinstance(original_height, int)
+        or isinstance(original_height, bool)
+        or original_width <= 0
+        or original_height <= 0
+    ):
         raise ValueError("Original image dimensions must be greater than zero.")
     if (
         not isinstance(output_width, int)
@@ -153,6 +203,7 @@ def calculate_luminance(rgb: tuple[int, int, int]) -> float:
     The result is ``0.299R + 0.587G + 0.114B`` on the usual 0–255 scale.
     Green contributes most because human vision is most sensitive to it.
     """
+    validate_rgb_color(rgb, "RGB color")
     red, green, blue = rgb
     return 0.299 * red + 0.587 * green + 0.114 * blue
 
@@ -184,23 +235,13 @@ def _calibrated_glyph_levels(
     _validate_charset(charset)
     if not isinstance(glyph_coverage, Mapping):
         raise ValueError("Glyph coverage must map each charset character to a value.")
-    if (
-        not isinstance(density_tolerance, (int, float))
-        or isinstance(density_tolerance, bool)
-        or not math.isfinite(density_tolerance)
-        or density_tolerance < 0
-    ):
+    if not _is_finite_number(density_tolerance) or density_tolerance < 0:
         raise ValueError("Density tolerance must be finite and nonnegative.")
     for character in charset:
         if character not in glyph_coverage:
             raise ValueError(f"Glyph coverage is missing character {character!r}.")
         density = glyph_coverage[character]
-        if (
-            not isinstance(density, (int, float))
-            or isinstance(density, bool)
-            or not math.isfinite(density)
-            or not 0 <= density <= 1
-        ):
+        if not _is_finite_number(density) or not 0 <= density <= 1:
             raise ValueError("Glyph coverage values must be finite numbers from 0 to 1.")
 
     ordered = sorted(
@@ -230,8 +271,7 @@ def map_brightness_to_calibrated_character(
     Dark input targets the densest measured glyph; bright input targets the
     lightest. Legacy callers can continue using ``map_brightness_to_character``.
     """
-    if math.isnan(brightness):
-        raise ValueError("Brightness must be a number, not NaN.")
+    brightness = _validate_finite_value(brightness, "Brightness")
     levels = _calibrated_glyph_levels(charset, glyph_coverage, density_tolerance)
     return _map_brightness_to_glyph_levels(brightness, levels)
 
@@ -239,12 +279,30 @@ def map_brightness_to_calibrated_character(
 def _map_brightness_to_glyph_levels(
     brightness: float, levels: Sequence[tuple[str, float]]
 ) -> str:
-    if math.isnan(brightness):
-        raise ValueError("Brightness must be a number, not NaN.")
+    brightness = _validate_finite_value(brightness, "Brightness")
     brightness = min(255.0, max(0.0, brightness))
     densest, lightest = levels[0][1], levels[-1][1]
     target = densest + (lightest - densest) * (brightness / 255.0)
-    return min(levels, key=lambda item: abs(item[1] - target))[0]
+    # Densities descend. Only the two neighbors of the insertion point
+    # can win; exact ties still prefer the earlier (denser) level.
+    left, right = 0, len(levels)
+    while left < right:
+        middle = (left + right) // 2
+        if levels[middle][1] > target:
+            left = middle + 1
+        else:
+            right = middle
+    if left == 0:
+        return levels[0][0]
+    previous, count = left - 1, len(levels)
+    above_error = abs(levels[previous][1] - target)
+    if left < count and abs(levels[left][1] - target) < above_error:
+        return levels[left][0]
+    # Preserve the first minimum even if extremely close custom densities
+    # on the upper side round to the same error at floating-point precision.
+    while previous and abs(levels[previous - 1][1] - target) == above_error:
+        previous -= 1
+    return levels[previous][0]
 
 
 def calculate_character_aspect_ratio(
@@ -263,8 +321,7 @@ def calculate_character_aspect_ratio(
 
 def _brightness_to_palette_index(brightness: float, palette_size: int) -> int:
     """Return the nearest evenly spaced palette level for a brightness value."""
-    if math.isnan(brightness):
-        raise ValueError("Brightness must be a number, not NaN.")
+    brightness = _validate_finite_value(brightness, "Brightness")
     clamped_brightness = min(255.0, max(0.0, brightness))
     index = round((clamped_brightness / 255.0) * (palette_size - 1))
     return min(palette_size - 1, max(0, index))
@@ -284,12 +341,16 @@ def adjust_luminance(
     ``255 * (Y / 255) ** (1 / gamma)``; gamma above one brightens midtones,
     while gamma below one darkens them. A value of one disables each adjustment.
     """
-    if math.isnan(luminance):
-        raise ValueError("Luminance must be a number, not NaN.")
+    luminance = _validate_finite_value(luminance, "Luminance")
     _validate_adjustment(brightness, "Brightness")
     _validate_adjustment(contrast, "Contrast")
     _validate_positive_finite(gamma, "Gamma")
 
+    return _adjust_luminance(luminance, brightness, contrast, gamma)
+
+
+def _adjust_luminance(luminance: float, brightness: float, contrast: float, gamma: float) -> float:
+    """Tone arithmetic for already-validated samples and settings."""
     value = min(255.0, max(0.0, luminance))
     value = min(255.0, max(0.0, value * brightness))
     value = min(255.0, max(0.0, 127.5 + (value - 127.5) * contrast))
@@ -344,7 +405,9 @@ def apply_floyd_steinberg_dithering(
         raise ValueError("The luminance matrix must be rectangular.")
 
     work = [list(row) for row in luminance_matrix]
-    if any(not math.isfinite(value) for row in work for value in row):
+    if any(
+        not _is_finite_number(value) for row in work for value in row
+    ):
         raise ValueError("Luminance values must be finite numbers.")
 
     height = len(work)
@@ -424,13 +487,17 @@ def _prepare_ascii_image(
 
     image = resize_image(source_image, output_width, char_aspect_ratio)
     pixels = image.load()
+    # The RGB Pillow resize guarantees byte channels; validate options once
+    # above rather than revalidating this known input and the same factors
+    # for every cell on a frame. Keep the Rec.601 and tone arithmetic intact.
     luminance_matrix: list[list[float]] = []
     for y in range(image.height):
         luminance_row: list[float] = []
         for x in range(image.width):
-            luminance = calculate_luminance(pixels[x, y])
+            red, green, blue = pixels[x, y]
+            luminance = 0.299 * red + 0.587 * green + 0.114 * blue
             luminance_row.append(
-                adjust_luminance(luminance, brightness, contrast, gamma)
+                _adjust_luminance(luminance, brightness, contrast, gamma)
             )
         luminance_matrix.append(luminance_row)
 
@@ -520,13 +587,16 @@ def convert_image_to_cells(
         gamma, dither, glyph_coverage,
     )
     pixels = resized.load()
+    unadjusted = saturation == brightness == contrast == gamma == 1.0
     cells: list[list[RenderedCell]] = []
     for y, glyph_row in enumerate(glyph_rows):
         row = []
         for x, character in enumerate(glyph_row):
-            rgb = adjust_rgb_color(
-                pixels[x, y], saturation, brightness, contrast, gamma
-            )
+            rgb = pixels[x, y]
+            # With identity controls the tone path rounds back to the same
+            # byte channels. Avoid three no-op tone passes per video cell.
+            if not unadjusted:
+                rgb = adjust_rgb_color(rgb, saturation, brightness, contrast, gamma)
             row.append(RenderedCell(character, *rgb))
         cells.append(row)
     return cells
@@ -573,28 +643,8 @@ def rgb_to_256_color_index(rgb: tuple[int, int, int]) -> int:
     grayscale ramp (232–255). The candidate with the smallest squared RGB
     distance is selected.
     """
-    if len(rgb) != 3 or any(
-        not isinstance(channel, int) or not 0 <= channel <= 255
-        for channel in rgb
-    ):
-        raise ValueError("RGB colors must contain three integer channels from 0 to 255.")
-
-    cube_levels = (0, 95, 135, 175, 215, 255)
-    cube_positions = tuple(
-        min(range(6), key=lambda index: abs(channel - cube_levels[index]))
-        for channel in rgb
-    )
-    cube_rgb = tuple(cube_levels[index] for index in cube_positions)
-    cube_index = 16 + 36 * cube_positions[0] + 6 * cube_positions[1] + cube_positions[2]
-
-    average = sum(rgb) / 3
-    gray_step = min(23, max(0, round((average - 8) / 10)))
-    gray_value = 8 + 10 * gray_step
-    gray_rgb = (gray_value, gray_value, gray_value)
-
-    cube_distance = sum((source - candidate) ** 2 for source, candidate in zip(rgb, cube_rgb))
-    gray_distance = sum((source - candidate) ** 2 for source, candidate in zip(rgb, gray_rgb))
-    return 232 + gray_step if gray_distance < cube_distance else cube_index
+    validate_rgb_color(rgb, "RGB colors")
+    return xterm256_color_index(rgb)
 
 
 def render_cells(

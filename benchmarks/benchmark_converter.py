@@ -353,6 +353,7 @@ def main(argv: list[str] | None = None) -> int:
         if not report.endswith("\n"):
             sys.stdout.write("\n")
     else:
+        arguments.output.parent.mkdir(parents=True, exist_ok=True)
         arguments.output.write_text(report, encoding="utf-8")
         print(f"Saved benchmark report to {arguments.output}", file=sys.stderr)
     return 0

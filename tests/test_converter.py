@@ -12,7 +12,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
+import color_utils
 import converter
+import render_presets
 
 
 @pytest.fixture
@@ -114,6 +116,48 @@ def test_character_mapping_rejects_empty_or_single_character_palettes(
 def test_character_mapping_rejects_duplicate_palette_characters() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         converter.map_brightness_to_character(128, "aba")
+
+
+@pytest.mark.parametrize(
+    "character",
+    ["█", "░", "▀", "─", "╬", "═", "●", "◊", "⣿", "⠁", "⠀"],
+)
+def test_rendered_cell_accepts_extended_unicode_glyphs(character: str) -> None:
+    cell = converter.RenderedCell(character, 10, 20, 30, (40, 50, 60))
+    assert cell.character == character
+    assert cell.background == (40, 50, 60)
+    assert converter.RenderedCell(character, 10, 20, 30).background is None
+
+
+def test_charset_validation_accepts_extended_and_braille_presets() -> None:
+    charsets = (
+        " ░▒▓█",
+        " ⠀⠁⣿",
+        render_presets.GLYPHSETS["extended"],
+        render_presets.GLYPHSETS["braille"],
+    )
+    for charset in charsets:
+        assert len(set(charset)) == len(charset)
+        # Mapping exercises the shared charset validation at both endpoints.
+        assert converter.map_brightness_to_character(0, charset) in charset
+        assert converter.map_brightness_to_character(255, charset) in charset
+
+
+def test_charset_validation_still_rejects_control_characters() -> None:
+    for charset in ("ab\n", "ab\r", "ab\x00", "ab\x7f"):
+        with pytest.raises(ValueError, match="newline|control"):
+            converter.map_brightness_to_character(128, charset)
+
+
+def test_convert_image_accepts_braille_charset_and_preserves_cells() -> None:
+    image = Image.new("RGB", (4, 2), (0, 0, 0))
+    cells = converter.convert_image_to_cells(
+        image, output_width=4, charset="⣿ ", char_aspect_ratio=1
+    )
+    assert cells
+    assert {cell.character for row in cells for cell in row} <= {"⣿", " "}
+    assert cells[0][0].character == "⣿"
+    assert converter.render_cells(cells, "monochrome") == "⣿⣿⣿⣿\n⣿⣿⣿⣿"
 
 
 def test_load_valid_jpeg_and_png(image_factory) -> None:
@@ -406,3 +450,152 @@ def test_cli_preserves_monochrome_and_supports_colored_plain_and_file_output(
     ) == 0
     plain_output = capsys.readouterr().out
     assert "\x1b[" not in plain_output
+
+
+@pytest.mark.parametrize(
+    "channels",
+    [
+        (True, 0, 0),
+        (0, True, 0),
+        (0, 0, True),
+        (True, True, True),
+    ],
+)
+def test_rendered_cell_rejects_boolean_rgb_channels(
+    channels: tuple[int, int, int],
+) -> None:
+    with pytest.raises(ValueError, match="Rendered cell RGB"):
+        converter.RenderedCell("#", *channels)
+    with pytest.raises(ValueError):
+        converter.calculate_luminance(channels)
+    with pytest.raises(ValueError):
+        converter.adjust_rgb_color(channels)
+
+
+def test_rendered_cell_rejects_boolean_background_channel() -> None:
+    with pytest.raises(ValueError, match="background"):
+        converter.RenderedCell("#", 0, 0, 0, (True, 0, 0))
+
+
+@pytest.mark.parametrize("rgb", [(1, 2), (1, 2, 3, 4), (1, 2, 300), (1, 2, "3"), None])
+def test_256color_quantizers_reject_invalid_rgb_values(rgb) -> None:
+    with pytest.raises(ValueError):
+        color_utils.rgb_to_xterm256(rgb)
+    with pytest.raises(ValueError):
+        color_utils.xterm256_color_index(rgb)
+    with pytest.raises(ValueError):
+        converter.rgb_to_256_color_index(rgb)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    ["1", None, True, float("nan"), float("inf"), float("-inf")],
+)
+def test_numeric_validation_raises_value_error_for_non_numbers(
+    invalid_value,
+) -> None:
+    with pytest.raises(ValueError):
+        converter.calculate_output_dimensions(10, 10, 10, invalid_value)
+    with pytest.raises(ValueError):
+        converter.adjust_luminance(100, brightness=invalid_value)
+    with pytest.raises(ValueError):
+        converter.adjust_luminance(invalid_value)
+    with pytest.raises(ValueError):
+        converter.map_brightness_to_character(invalid_value)
+
+
+@pytest.mark.parametrize(
+    "invalid_value",
+    ["x", None, True, float("nan"), float("inf")],
+)
+def test_dithering_rejects_non_finite_or_non_numeric_luminance(
+    invalid_value,
+) -> None:
+    with pytest.raises(ValueError, match="finite"):
+        converter.apply_floyd_steinberg_dithering([[invalid_value]], " .#")
+
+
+def test_load_rejects_decompression_bomb_image(tmp_path: Path, monkeypatch) -> None:
+    path = tmp_path / "large.png"
+    Image.new("RGB", (64, 48), (20, 80, 150)).save(path, format="PNG")
+    monkeypatch.setattr(Image, "MAX_IMAGE_PIXELS", 100)
+
+    with pytest.raises(ValueError, match="too large"):
+        converter.load_image(path)
+
+
+def test_color_utils_quantization_parity_for_representative_colors() -> None:
+    cube_levels = (0, 95, 135, 175, 215, 255)
+    samples = [
+        (red, green, blue)
+        for red in cube_levels
+        for green in cube_levels
+        for blue in cube_levels
+    ]
+    samples.extend((value, value, value) for value in range(256))
+    samples.extend(
+        ((index * 37) % 256, (index * 91) % 256, (index * 143) % 256)
+        for index in range(2000)
+    )
+
+    def palette_rgb(index: int) -> tuple[int, int, int]:
+        if index >= 232:
+            value = 8 + 10 * (index - 232)
+            return value, value, value
+        offset = index - 16
+        return (
+            cube_levels[offset // 36],
+            cube_levels[(offset % 36) // 6],
+            cube_levels[offset % 6],
+        )
+
+    for rgb in samples:
+        quantized = color_utils.rgb_to_xterm256(rgb)
+        index = color_utils.xterm256_color_index(rgb)
+        assert converter.rgb_to_xterm256(rgb) == quantized
+        assert converter.rgb_to_256_color_index(rgb) == index
+        assert palette_rgb(index) == quantized
+
+
+def test_color_utils_rejects_boolean_channels() -> None:
+    for rgb in ((True, 0, 0), (0, False, 0), (0, 0, True)):
+        with pytest.raises(ValueError):
+            color_utils.rgb_to_xterm256(rgb)
+        with pytest.raises(ValueError):
+            color_utils.xterm256_color_index(rgb)
+        with pytest.raises(ValueError):
+            converter.rgb_to_256_color_index(rgb)
+
+
+def test_calibrated_lookup_matches_linear_reference_at_density_boundaries():
+    from fractions import Fraction
+
+    levels = [("@", 0.875), ("#", 0.625), ("*", 0.5), (".", 0.125), (" ", 0.0)]
+    for level in range(-1, 1022):
+        value = float(Fraction(level, 4))
+        clamped = min(255.0, max(0.0, value))
+        target = levels[0][1] + (levels[-1][1] - levels[0][1]) * (clamped / 255.0)
+        expected = min(levels, key=lambda item: abs(item[1] - target))[0]
+        assert converter._map_brightness_to_glyph_levels(value, levels) == expected
+
+
+def test_unadjusted_video_cells_keep_exact_resized_rgb_and_reference_glyphs():
+    from PIL import Image
+
+    image = Image.new("RGB", (4, 2))
+    image.putdata([(0, 0, 0), (1, 2, 128), (254, 255, 1), (25, 124, 51),
+                   (255, 255, 255), (16, 15, 14), (122, 128, 9), (254, 254, 254)])
+    charset = "@#:. "
+    density = dict(zip(charset, (0.9, 0.72, 0.44, 0.1, 0.0)))
+    aspect = 1.0
+    result = converter.convert_image_to_cells(
+        image, output_width=4, charset=charset, char_aspect_ratio=aspect,
+        glyph_coverage=density,
+    )
+    samples = list(converter.resize_image(image, 4, aspect).get_flattened_data())
+    levels = converter._calibrated_glyph_levels(charset, density)
+    for sample, cell in zip(samples, (cell for row in result for cell in row)):
+        brightness = converter.adjust_luminance(converter.calculate_luminance(sample))
+        target = levels[0][1] + (levels[-1][1] - levels[0][1]) * (brightness / 255.0)
+        expected = min(levels, key=lambda item: abs(item[1] - target))[0]
+        assert (cell.character, cell.red, cell.green, cell.blue) == (expected, *sample)

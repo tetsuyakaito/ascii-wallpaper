@@ -1,0 +1,2 @@
+# Test tooling only; runtime dependencies stay in requirements.txt.
+pytest==9.2.0
