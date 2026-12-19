@@ -35,7 +35,6 @@ py-modules = [
     "cli_utils",
     "color_utils",
     "converter",
-    "demo_animation",
     "glyph_matching",
     "preview",
     "render_presets",

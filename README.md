@@ -2,16 +2,26 @@
 
 Render still images and videos as animated ASCII in a pygame window.
 
+## In action
+
+![Procedural landscape alongside its ASCII conversion](docs/assets/procedural-demo.svg)
+
+This 72 × 24 illustration uses a synthetic landscape and the default converter,
+not a capture of the desktop. To generate a fresh comparison, run
+`.venv/bin/python docs/generate_demo.py`.
+
+The checkout-only GIF demo includes the optional particle effect:
+`.venv/bin/python -m examples.gif_showcase samples/img1.jpg`. It is not part
+of the installed wallpaper commands.
+
 ## Quick start (no activation needed — recommended)
 
-The wrapper scripts create `.venv` if needed, install `requirements.txt`
-into it, and run `preview.py` with `.venv/bin/python` (never the system
-python, which does not have pygame installed):
+The same wrapper works from Bash, Zsh, and Fish. It creates `.venv` if
+needed, installs `requirements.txt`, and runs the preview with `.venv/bin/python`:
 
 ```sh
-./run_preview.sh  samples/vid1.mp4 --width 80 --color-mode truecolor   # bash/zsh/fish
-./run_preview.fish samples/vid1.mp4 --width 80 --color-mode truecolor  # fish
-./run_preview.sh  samples/img1.jpg --width 120 --fullscreen
+./run_preview.sh samples/vid1.mp4 --width 80 --color-mode truecolor
+./run_preview.sh samples/img1.jpg --width 120 --fullscreen
 ```
 
 ## Manual setup with a virtualenv
@@ -66,10 +76,9 @@ stale test count—run the command for the current checkout. `pytest` discovers
 
 ## Render quality presets
 
-Both `preview.py` and `wallpaper.py` accept `--quality {fast,balanced,detailed}`
-and `--glyph-only`. Still images default to `detailed`; videos default to
-`balanced`, which is lighter than detailed but still slower than the old ASCII
-path.
+Both `preview.py` and `wallpaper.py` accept `--quality {fast,balanced,detailed}`.
+Still images default to `detailed`; videos default to `balanced`, which is
+lighter than `detailed` but still slower than the old ASCII path.
 
 ```sh
 .venv/bin/python preview.py samples/img1.jpg --quality detailed

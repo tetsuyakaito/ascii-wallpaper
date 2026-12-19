@@ -401,8 +401,7 @@ class PygameRenderer:
                     "fish), install dependencies with "
                     f"`{sys.executable} -m pip install -r requirements.txt`, "
                     "or skip activation entirely with "
-                    "`./run_preview.sh <args>` (bash/zsh/fish) or "
-                    "`./run_preview.fish <args>` (fish)."
+                    "`./run_preview.sh <args>` (bash/zsh/fish)."
                 ) from error
         self._pygame = pygame_module
         self._closed = False

@@ -16,6 +16,7 @@ dist/
 
 # Generated benchmark/comparison artifacts (files stay on disk)
 output/
+docs/assets/procedural-source.png
 
 # Large local sample videos (files stay on disk; not needed for the test suite)
 samples/vid4.mp4

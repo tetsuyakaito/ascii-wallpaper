@@ -1023,11 +1023,10 @@ The complete optimized 393-frame generation and cache size have not yet been
 measured. Manual `--width 700` creates about 13.6× the automatic grid's cells
 and remains much slower; omitting `--width` uses the active font/display grid.
 
-An exact-settings PNG/AVI cache is repacked losslessly on the next normal launch
-without re-running ASCII conversion; its old file is removed after validation.
-Other prior per-width/color/AI variants remain until used or cleared. The
-XDG cache may therefore retain variants for other settings; `--clear-cache`
-removes completed entries for the selected source. Benchmarks and first-frame
+PNG/AVI caches are no longer opened or converted automatically. On a current
+MKV cache miss, render from the source video once. Use `--clear-cache` with
+the source video to reclaim old AVI files and any unneeded MKV variants.
+Benchmarks and first-frame
 comparison are under `output/video_cache/optimization/`; the actual-cache
 codec comparison report is `output/video_cache/optimization/codec_comparison.json`.
 See `docs/persistent_video_cache.md` for measurements and limitations.
@@ -1041,9 +1040,9 @@ See `docs/persistent_video_cache.md` for measurements and limitations.
   settings, basic Ruff settings, and optional `dev`/`flow` extras.
   `requirements-dev.txt` adds only `pytest`; `requirements.txt` remains the
   core dependency list (`pygame-ce`, `Pillow`, `av`, no audio). `.github/workflows/ci.yml`
-  runs pytest on Python 3.14 with dummy SDL drivers. `run_preview.sh` and
-  `run_preview.fish` now verify `pygame`, `PIL`, and `av`; the stray text at
-  the end of the fish script was removed.
+  runs pytest on Python 3.14 with dummy SDL drivers. `run_preview.sh` verifies
+  `pygame`, `PIL`, and `av`, and works from Bash, Zsh, and Fish. The legacy
+  `run_preview.fish` command forwards to it.
 - Test counts: the counts in Sections 3, 15, 17, and 18 are historical
   per-phase snapshots. On 2026-12-16, before this audit wave, the baseline was
   214 passing tests with dummy SDL environment variables. After the audit
@@ -1163,10 +1162,9 @@ background behavior for the atlas matcher.
   identity includes the selected preset metadata
   (including glyph set and background-fill mode) in addition to source hash,
   font, grid, color, fit, flow/AI settings, and algorithm versions.
-- v2 and older caches do not alias v3 output. They are rebuilt from source (or
-  migrated only where lossless repacking is valid); `--clear-cache` /
-  `--rebuild-cache` remain available. Expect one build per preset/background-fill
-  variant.
+- v2 and older caches do not alias v3 output. Rebuild older caches from source;
+  `--clear-cache` / `--rebuild-cache` remain available. Expect one build per
+  preset/background-fill variant.
 - `pyproject.toml` adds `render_presets` to the flat `py-modules` list. Core
   dependencies are unchanged: `pygame-ce`, `Pillow`, and `av`. Presets and
   enhancement use Pillow only; no new dependency was added.

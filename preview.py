@@ -82,8 +82,7 @@ def make_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
-        "--glyph-only", action="store_true",
-        help="Keep glyph ink only on an empty background (this is the default)",
+        "--glyph-only", action="store_true", help=argparse.SUPPRESS,
     )
     render_style = parser.add_mutually_exclusive_group()
     render_style.add_argument(
