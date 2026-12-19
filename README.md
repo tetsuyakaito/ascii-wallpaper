@@ -88,7 +88,9 @@ path.
 By default only the colored glyphs are drawn; cell backgrounds stay empty and
 transparent to the configured background. Cells matching that background can
 stay blank; other tones are drawn with glyph ink. Pass `--background-fill` to opt in to painted per-cell background
-rectangles (a separate cache identity). Extended Unicode glyphs that
+rectangles (a separate cache identity). Use `--text-only` for printable ASCII
+ink without Unicode block glyphs while keeping your selected quality tuning.
+Extended Unicode glyphs that
 the active font cannot rasterize distinctly are filtered; Braille patterns are
 synthesized from dot geometry and work even when the font lacks Braille glyphs.
 Detailed/Braille matching is slower than ASCII matching,
@@ -118,8 +120,8 @@ Video wallpaper loops by default; pass `--no-loop` to play once. Video mode
 pre-renders a lossless Full HD RGB H.264 cache on first use and reuses it on
 later launches. Use `--rebuild-cache` to regenerate, `--live` to use the
 existing live converter, or `--clear-cache` to remove that video's cached
-variants. Optional Gemini guidance follows the `GEMINI_API_KEY` opt-in;
-`--no-ai-guidance` disables it. Preview video looping remains opt-in with
+variants. Gemini guidance is off unless requested with `--ai-guidance`
+and a configured `GEMINI_API_KEY`. Preview video looping remains opt-in with
 `--loop`. See
 [`docs/persistent_video_cache.md`](docs/persistent_video_cache.md) for codec
 measurements, timing, cache location, and limitations.

@@ -235,9 +235,6 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
         def lookup(self, _identity):
             return None
 
-        def find_legacy_lossless_entry(self, _identity):
-            return None
-
     class Renderer:
         cell_metrics = (8, 16)
         font_path = "/test/font.ttf"

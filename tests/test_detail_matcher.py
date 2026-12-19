@@ -470,3 +470,17 @@ def test_render_preset_metadata_keeps_public_contract() -> None:
     assert metadata["glyph_set"] == "braille"
     assert metadata["charset"] == GLYPHSETS["braille"]
     assert metadata["background_fill"] is True
+
+
+def test_text_only_preserves_quality_but_excludes_graphics() -> None:
+    from render_presets import PRINTABLE_ASCII, resolve_quality
+
+    detailed = resolve_quality("detailed")
+    text = resolve_quality("detailed", text_only=True)
+    assert text == replace(
+        detailed, charset=PRINTABLE_ASCII, glyph_set="ascii", background_fill=False,
+    )
+    assert text.as_metadata() != detailed.as_metadata()
+    assert "A" in text.charset and "█" not in text.charset and "⣿" not in text.charset
+    with pytest.raises(ValueError, match="cannot paint"):
+        resolve_quality("detailed", text_only=True, background_fill=True)

@@ -51,8 +51,8 @@ calculated for 1920×1080; manual `--width` remains available. Source timestamps
 are normalized to the first frame and written with a 1 ms Matroska time base.
 Audio is omitted.
 
-With `GEMINI_API_KEY` set, and OpenCV available, first generation follows the
-project's existing automatic Gemini opt-in. Guidance runs asynchronously and
+First generation only uses cloud guidance when `--ai-guidance` is passed,
+`GEMINI_API_KEY` is configured, and OpenCV is available. Guidance runs asynchronously and
 does not hold up conversion. The model and enabled/disabled mode are part of
 the key. `--no-ai-guidance` forces a normal-renderer cache. A cache hit never
 creates an AI worker or requests guidance. AI guidance is not required.
@@ -62,7 +62,9 @@ promotion, the engine stream-decodes it, checks frame count and dimensions,
 compares a running RGB digest against every rasterized input frame, and checks
 each timestamp (the validator refuses a maximum error above 0.51 ms). Only
 then does it atomically rename the media and write complete metadata. A file
-lock prevents concurrent duplicate generation. Ctrl+C closes PyAV and removes
+lock prevents concurrent duplicate generation. A competing command shows a
+wait message and times out after 15 seconds; Ctrl+C cancels the wait. During
+a build, Ctrl+C closes PyAV and removes
 the current process's temporary output. A failed or partial file is never
 treated as complete.
 
@@ -179,13 +181,10 @@ For context, the prior warmed live-render benchmark of the same source at this
 grid measured 2.65 FPS, 298 dropped frames over the 30-frame comparison run,
 and 387 ms mean playback latency. A cache hit removes conversion from repeat
 launches. First-time glyph matching remains the largest generation cost. The
-cache format changed from `.avi` to `.mkv`. An exact-settings legacy PNG/AVI
-entry with the current algorithm version is repacked from its already-rendered
-frames on the next normal launch; conversion and glyph matching are skipped.
-The old pair is removed only after the replacement has passed frame, RGB-pixel,
-timestamp, and metadata checks. Older entries do not alias v4 output.
-Other settings and preset variants remain until used or
-cleared. `--rebuild-cache` skips migration and performs a fresh raster render
+cache format changed from `.avi` to `.mkv`. Old AVI caches are not converted at
+startup; on a miss, wallpaper regenerates from the source. Older entries do
+not alias v4 output and stay on disk until cleared. `--rebuild-cache` performs
+a fresh raster render
 (a failed forced rebuild preserves the previous valid cache). No display
 resolution is silently reduced.
 
@@ -220,12 +219,10 @@ The complete measured reports are `output/video_cache/codec_comparison.json`,
 
 ## Limitations
 
-- The old PNG/AVI sample cache is approximately 618.5 MiB for 13.1 seconds. An
-  exact-settings current-algorithm PNG/AVI cache is replaced by a validated
-  H.264 cache on the next normal launch; pre-v4 entries and unrelated
-  resolution/color/AI/preset variants remain until cleared or rebuilt. New
-  H.264 caches were 86% smaller in the 90-frame codec comparison; longer-clip
-  size varies with rendered content.
+- The old PNG/AVI sample cache was approximately 618.5 MiB for 13.1 seconds.
+  `--clear-cache` removes old AVI entries for the source as well as current MKV
+  entries. H.264 caches were 86% smaller in the historical 90-frame codec
+  comparison; longer-clip size varies with rendered content.
 - Glyph matching remains CPU-intensive, especially with manual widths well
   above the automatic display-derived grid. `detailed` adds up to 256 Braille
   candidates and per-cell background fitting; cache generation can therefore

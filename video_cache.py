@@ -7,9 +7,10 @@ converter, glyph matcher, direction analyzer, or AI guidance worker.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from collections import deque
 from dataclasses import asdict, dataclass, fields as dataclass_fields
+import errno
 from fractions import Fraction
 from functools import lru_cache
 import fcntl
@@ -50,6 +51,8 @@ VIDEO_PIXEL_FORMAT = "rgb24"
 VIDEO_SUFFIX = ".mkv"
 _CACHE_NAME = re.compile(r"^[a-f0-9]{64}\.(?:avi|mkv)$")
 _TEMPORARY_NAME = re.compile(r"^[a-f0-9]{64}\.tmp-[^/]+$")
+_CACHE_LOCK_TIMEOUT_SECONDS = 15.0
+_CACHE_LOCK_POLL_SECONDS = 0.1
 
 
 class VideoCacheError(RuntimeError):
@@ -228,12 +231,40 @@ class PreRenderedVideoCache:
             self.root / source_key,
         )
 
+    def locked(self, identity: CacheIdentity) -> AbstractContextManager[None]:
+        return self._locked_source(identity.source_directory, identity.source_path)
+
     @contextmanager
-    def locked(self, identity: CacheIdentity) -> Iterator[None]:
-        identity.source_directory.mkdir(parents=True, exist_ok=True)
-        lock_path = identity.source_directory / ".cache.lock"
-        with lock_path.open("a+b") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+    def _locked_source(self, directory: Path, source: Path) -> Iterator[None]:
+        # Different widths/settings share a lock: cleanup and --clear-cache
+        # touch multiple entries at once. Never unlink the lock file itself.
+        directory.mkdir(parents=True, exist_ok=True)
+        with (directory / ".cache.lock").open("a+b") as lock_file:
+            deadline = None
+            while True:
+                try:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as error:
+                    if error.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    now = time.monotonic()
+                    if deadline is None:
+                        deadline = now + _CACHE_LOCK_TIMEOUT_SECONDS
+                        print(
+                            f"Waiting for the video cache lock for {source.name!r}. "
+                            "Another process is using this cache. Press Ctrl+C to cancel.",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    remaining = deadline - now
+                    if remaining <= 0:
+                        raise VideoCacheError(
+                            f"The video cache for {source.name!r} is still locked after "
+                            f"{_CACHE_LOCK_TIMEOUT_SECONDS:g}s. Let the other wallpaper "
+                            "command finish or stop it, then retry."
+                        ) from None
+                    time.sleep(min(_CACHE_LOCK_POLL_SECONDS, remaining))
             try:
                 yield
             finally:
@@ -381,29 +412,24 @@ class PreRenderedVideoCache:
         if not source_directory.exists():
             return 0, 0
         removed, removed_bytes = 0, 0
-        source_directory.mkdir(parents=True, exist_ok=True)
-        with (source_directory / ".cache.lock").open("a+b") as lock_file:
-            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
-            try:
-                for candidate in source_directory.iterdir():
-                    if candidate.name == ".cache.lock":
-                        continue
-                    owned_entry = (
-                        _CACHE_NAME.fullmatch(candidate.name)
-                        or re.fullmatch(r"[a-f0-9]{64}\.json", candidate.name)
-                        or _TEMPORARY_NAME.fullmatch(candidate.name)
-                    )
-                    if not owned_entry or not candidate.is_file():
-                        continue
-                    try:
-                        removed_bytes += candidate.stat().st_size
-                        candidate.unlink()
-                        removed += 1
-                    except FileNotFoundError:
-                        pass
-                _fsync_directory(source_directory)
-            finally:
-                fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        with self._locked_source(source_directory, source):
+            for candidate in source_directory.iterdir():
+                if candidate.name == ".cache.lock":
+                    continue
+                owned_entry = (
+                    _CACHE_NAME.fullmatch(candidate.name)
+                    or re.fullmatch(r"[a-f0-9]{64}\.json", candidate.name)
+                    or _TEMPORARY_NAME.fullmatch(candidate.name)
+                )
+                if not owned_entry or not candidate.is_file():
+                    continue
+                try:
+                    removed_bytes += candidate.stat().st_size
+                    candidate.unlink()
+                    removed += 1
+                except FileNotFoundError:
+                    pass
+            _fsync_directory(source_directory)
         return removed, removed_bytes
 
 

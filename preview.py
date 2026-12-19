@@ -51,7 +51,7 @@ def make_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path, help="Input image or video")
     parser.add_argument("--width", type=int, default=120, help="ASCII output columns")
-    parser.add_argument("--fps", type=int, choices=(30, 60), default=60, help="Target preview frame rate")
+    parser.add_argument("--fps", type=int, choices=(30, 60), default=60, help="Still-image animation FPS; video follows source timestamps.")
     parser.add_argument("--fullscreen", action="store_true", help="Open fullscreen")
     parser.add_argument("--font-size", type=int, default=16, help="Monospace font size")
     parser.add_argument(
@@ -85,13 +85,23 @@ def make_parser() -> argparse.ArgumentParser:
         "--glyph-only", action="store_true",
         help="Keep glyph ink only on an empty background (this is the default)",
     )
-    parser.add_argument(
+    render_style = parser.add_mutually_exclusive_group()
+    render_style.add_argument(
+        "--text-only", action="store_true",
+        help="Use printable ASCII ink only, keeping the selected quality tuning.",
+    )
+    render_style.add_argument(
         "--background-fill", action="store_true",
         help="Opt in to painting fitted per-cell background rectangles",
     )
-    parser.add_argument(
+    ai_mode = parser.add_mutually_exclusive_group()
+    ai_mode.add_argument(
+        "--ai-guidance", action="store_true",
+        help="Opt in to sending sampled frames to Gemini (requires GEMINI_API_KEY).",
+    )
+    ai_mode.add_argument(
         "--no-ai-guidance", action="store_true",
-        help="Disable optional Gemini scene analysis even when GEMINI_API_KEY is set",
+        help="Keep Gemini scene analysis off (the default).",
     )
     return parser
 
@@ -211,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
             is_video=is_video,
             glyph_only=arguments.glyph_only,
             background_fill=arguments.background_fill,
+            text_only=arguments.text_only,
         )
         renderer = PygameRenderer(
             RendererConfig(
@@ -238,7 +249,7 @@ def main(argv: list[str] | None = None) -> int:
                 f"background fill: {'on' if preset.background_fill else 'off'}).",
                 flush=True,
             )
-            guidance_worker = make_guidance_worker(disabled=arguments.no_ai_guidance)
+            guidance_worker = make_guidance_worker(disabled=not arguments.ai_guidance)
             char_aspect_ratio = converter.calculate_character_aspect_ratio(
                 *renderer.cell_metrics
             )

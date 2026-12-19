@@ -885,6 +885,38 @@ def test_lookup_waits_for_exclusive_cache_lock(
     assert not thread.is_alive()
 
 
+@pytest.mark.parametrize("action", ("lookup", "clear"))
+def test_cache_contention_reports_and_times_out_without_unlocking_writer(
+    tmp_path: Path, vfr_video: Path, monkeypatch, capsys, action: str
+) -> None:
+    import video_cache
+
+    monkeypatch.setattr(video_cache, "_CACHE_LOCK_TIMEOUT_SECONDS", 0.03)
+    monkeypatch.setattr(video_cache, "_CACHE_LOCK_POLL_SECONDS", 0.005)
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    first = cache.identify(vfr_video, {"width": 80})
+    second = cache.identify(vfr_video, {"width": 120})
+    assert first.key != second.key
+    assert first.source_directory == second.source_directory
+
+    with cache.locked(first):
+        temporary = first.source_directory / f"{first.key}.tmp-test.mkv"
+        temporary.write_bytes(b"writer owns this file")
+        operation = (lambda: cache.lookup(second)) if action == "lookup" else (
+            lambda: cache.clear_source(vfr_video)
+        )
+        started = time.monotonic()
+        with pytest.raises(VideoCacheError, match=r"still locked after 0\.03s"):
+            operation()
+        assert time.monotonic() - started >= 0.03
+        assert capsys.readouterr().err.count("Waiting for the video cache lock") == 1
+        assert temporary.is_file()
+
+    assert cache.lookup(second) is None
+    assert cache.clear_source(vfr_video) == (1, len(b"writer owns this file"))
+    assert (first.source_directory / ".cache.lock").is_file()
+
+
 def test_open_cached_source_revalidates_and_opens_entry(
     tmp_path: Path, vfr_video: Path
 ) -> None:

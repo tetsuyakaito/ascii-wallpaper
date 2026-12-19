@@ -34,7 +34,6 @@ from video_cache import (
     VideoEncoderUnavailableError,
     build_pre_rendered_video,
     make_render_settings,
-    repack_legacy_cache,
 )
 
 
@@ -45,7 +44,10 @@ def make_parser() -> argparse.ArgumentParser:
         "--width", type=int, default=None,
         help="ASCII output columns (default: fit the active display using font metrics)",
     )
-    parser.add_argument("--fps", type=int, choices=(30, 60), default=60)
+    parser.add_argument(
+        "--fps", type=int, choices=(30, 60), default=60,
+        help="Target frame rate for still-image animation (video follows source timestamps).",
+    )
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
     parser.add_argument(
@@ -65,7 +67,12 @@ def make_parser() -> argparse.ArgumentParser:
             "Keep glyph ink only on an empty background (this is the default)."
         ),
     )
-    parser.add_argument(
+    render_style = parser.add_mutually_exclusive_group()
+    render_style.add_argument(
+        "--text-only", action="store_true",
+        help="Use printable ASCII ink only, keeping the selected quality tuning.",
+    )
+    render_style.add_argument(
         "--background-fill",
         action="store_true",
         help="Opt in to painting fitted per-cell background rectangles.",
@@ -99,9 +106,14 @@ def make_parser() -> argparse.ArgumentParser:
         "--clear-cache", action="store_true",
         help="Remove generated video cache entries for this source and exit",
     )
-    parser.add_argument(
+    ai_mode = parser.add_mutually_exclusive_group()
+    ai_mode.add_argument(
+        "--ai-guidance", action="store_true",
+        help="Opt in to sending sampled frames to Gemini (requires GEMINI_API_KEY).",
+    )
+    ai_mode.add_argument(
         "--no-ai-guidance", action="store_true",
-        help="Disable optional Gemini scene analysis even when GEMINI_API_KEY is set",
+        help="Keep Gemini scene analysis off (the default).",
     )
     return parser
 
@@ -137,7 +149,12 @@ def main(argv: list[str] | None = None) -> int:
     if (args.rebuild_cache or args.live or args.clear_cache) and not is_video:
         parser.error("--rebuild-cache, --live, and --clear-cache apply to video inputs")
     if args.clear_cache:
-        removed, removed_bytes = PreRenderedVideoCache().clear_source(args.source)
+        try:
+            removed, removed_bytes = PreRenderedVideoCache().clear_source(args.source)
+        except KeyboardInterrupt:
+            return 130
+        except (OSError, VideoCacheError) as error:
+            parser.error(str(error))
         print(
             f"Removed {removed} cached file(s), {removed_bytes / (1024 * 1024):.2f} MiB.",
             flush=True,
@@ -149,6 +166,7 @@ def main(argv: list[str] | None = None) -> int:
         is_video=is_video,
         glyph_only=args.glyph_only,
         background_fill=args.background_fill,
+        text_only=args.text_only,
     )
 
     renderer = None
@@ -179,8 +197,8 @@ def main(argv: list[str] | None = None) -> int:
             if renderer is not None:
                 renderer.request_stop()
             if cache_build_active:
-                # The cache builder catches this only to close PyAV and remove
-                # its own temporary file before the CLI exits.
+                # Interrupt both cache lock waits and active generation. The
+                # cache builder closes PyAV and cleans up its temporary file.
                 raise KeyboardInterrupt
 
         for signum in (signal.SIGINT, signal.SIGTERM):
@@ -194,6 +212,7 @@ def main(argv: list[str] | None = None) -> int:
                 nonlocal cache_build_active
                 cache_build_active = active
 
+            set_cache_build_active(True)
             try:
                 stats = _run_cached_video(
                     args, renderer, set_cache_build_active, preset
@@ -210,6 +229,8 @@ def main(argv: list[str] | None = None) -> int:
                     f"{stats.actual_fps:.1f} FPS, {stats.dropped_frames} dropped frames."
                 )
                 return 130 if stop_requested else 0
+            finally:
+                set_cache_build_active(False)
 
         glyph_atlas = renderer.calibrate_glyph_atlas(preset.charset)
         # One atlas can omit unsupported/duplicate glyphs. Extended and Braille
@@ -225,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
             f"cell {glyph_atlas.cell_size[0]}×{glyph_atlas.cell_size[1]} px.",
             flush=True,
         )
-        guidance_worker = make_guidance_worker(disabled=args.no_ai_guidance)
+        guidance_worker = make_guidance_worker(disabled=not args.ai_guidance)
         if guidance_worker is not None:
             print(
                 "Gemini scene guidance is enabled; sampled image/video frames "
@@ -343,6 +364,7 @@ def _run_cached_video(
             is_video=True,
             glyph_only=bool(getattr(args, "glyph_only", False)),
             background_fill=bool(getattr(args, "background_fill", False)),
+            text_only=bool(getattr(args, "text_only", False)),
         )
     cache = PreRenderedVideoCache()
     char_aspect = converter.calculate_character_aspect_ratio(*renderer.cell_metrics)
@@ -391,32 +413,6 @@ def _run_cached_video(
     )
     identity = cache.identify(args.source, settings)
     entry = None if args.rebuild_cache else cache.lookup(identity)
-    if entry is None and not args.rebuild_cache:
-        legacy_entry = cache.find_legacy_lossless_entry(identity)
-        if legacy_entry is not None:
-            try:
-                entry, repack_stats, was_cache_hit = repack_legacy_cache(
-                    cache, identity, legacy_entry
-                )
-            except VideoEncoderUnavailableError:
-                raise
-            except VideoCacheError as error:
-                print(
-                    f"Could not losslessly repack the previous raster cache ({error}); "
-                    "rendering from the source video instead.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                entry = None
-            else:
-                if not was_cache_hit:
-                    print(
-                        f"Compressed the existing raster cache without ASCII re-rendering "
-                        f"in {repack_stats.elapsed_seconds:.1f}s; "
-                        f"new size {repack_stats.output_bytes / (1024 * 1024):.1f} MiB.",
-                        flush=True,
-                    )
-
     if entry is None:
         print(
             f"Pre-rendering {source_width}×{source_height} video "
@@ -429,7 +425,6 @@ def _run_cached_video(
             ),
             flush=True,
         )
-        set_cache_build_active(True)
         try:
             atlas = renderer.calibrate_glyph_atlas(preset.charset)
             print(
@@ -474,7 +469,6 @@ def _run_cached_video(
         finally:
             if "guidance_worker" in locals() and guidance_worker is not None:
                 guidance_worker.close()
-            set_cache_build_active(False)
         if not was_hit:
             print(
                 f"Cache ready: {build_stats.frames} frames in "
@@ -502,6 +496,7 @@ def _run_cached_video(
         cached_source = open_cached_source(identity, entry)
     else:
         cached_source = VideoSource(entry.video_path)
+    set_cache_build_active(False)
     return CachedVideoPlayback(
         cached_source,
         renderer,
@@ -513,8 +508,8 @@ def _run_cached_video(
 
 
 def _cache_ai_enabled(args: argparse.Namespace) -> bool:
-    """Match existing opt-in-by-key behavior when optical flow is available."""
-    if args.no_ai_guidance or not os.environ.get("GEMINI_API_KEY", "").strip():
+    """Allow cloud guidance only after an explicit request with dependencies."""
+    if not getattr(args, "ai_guidance", False) or not os.environ.get("GEMINI_API_KEY", "").strip():
         return False
     try:
         import cv2  # noqa: F401

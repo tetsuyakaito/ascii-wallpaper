@@ -71,11 +71,12 @@ video looping stays opt-in with `--loop`). Wallpaper mode uses the automatic
 grid by default, supports manual `--width`, and contain-fits the rendered frame
 so the source aspect ratio is preserved. Explicit widths larger than the
 screen are honored and use the renderer's existing fit scale. Both commands
-accept `--quality` and `--glyph-only`; video wallpaper also accepts `--fps`,
+accept `--quality` and `--text-only`. Text-only keeps the quality tuning but
+uses printable ASCII and no per-cell background rectangles. Video wallpaper
+uses the source timestamps rather than the still-image `--fps` flag. It also accepts
 `--font-size`, `--font-path`, `--color-mode`, `--background`, `--speed`, and
 the cache flags `--rebuild-cache`, `--live`, and `--clear-cache`; optional
-Gemini guidance follows `GEMINI_API_KEY` and can be disabled with
-`--no-ai-guidance`. See
+Gemini guidance needs both `--ai-guidance` and `GEMINI_API_KEY`. See
 [`persistent_video_cache.md`](persistent_video_cache.md) for cache behavior,
 including the v4 cache identity that includes preset and background fill.
 

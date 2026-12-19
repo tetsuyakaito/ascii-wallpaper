@@ -276,11 +276,11 @@ def test_preview_main_static_guidance_submits_original_source_image(
 
     worker = FakeWorker()
     monkeypatch.setattr(
-        preview, "make_guidance_worker", lambda *, disabled=False: worker
+        preview, "make_guidance_worker", lambda *, disabled=False: None if disabled else worker
     )
     monkeypatch.setattr(preview, "GuidedImageFrameSource", FakeGuided)
 
-    assert preview.main([str(image_path)]) == 0
+    assert preview.main([str(image_path), "--ai-guidance"]) == 0
     engine_kwargs = captured["engine_kwargs"]
     assert submitted and submitted[0] is engine_kwargs["source_image"]
     assert guided_calls[0]["source"] is engine_kwargs["source_image"]

@@ -3,11 +3,10 @@
 ## Enablement and privacy
 
 AI assistance is optional and does not add a Python package to the normal
-requirements. When `GEMINI_API_KEY` is present in the process environment, both
-`preview.py` and `wallpaper.py` enable scene guidance automatically. The app
-prints a notice because sampled image/video frames are sent to Google's Gemini
-API. Pass `--no-ai-guidance` to keep the source local even when the key is set.
-Without a key, the existing deterministic path runs normally.
+requirements. Both `preview.py` and `wallpaper.py` keep scene guidance off
+unless you pass `--ai-guidance` and configure `GEMINI_API_KEY`. When enabled,
+the app prints a notice because sampled frames are sent to Google's Gemini
+API. `--no-ai-guidance` is accepted as an explicit spelling of the local default.
 
 The default model is `gemini-3.5-flash-lite` (a blank `GEMINI_MODEL` also falls
 back to the default); set `GEMINI_MODEL` to another vision model enabled for
@@ -22,7 +21,7 @@ header; it is not written to the repository or included in error messages.
 
 ```sh
 # With GEMINI_API_KEY already set in your environment:
-.venv/bin/python preview.py samples/vid1.mp4 --width 80
+.venv/bin/python preview.py samples/vid1.mp4 --width 80 --ai-guidance
 .venv/bin/python preview.py samples/vid1.mp4 --width 80 --quality balanced --glyph-only
 .venv/bin/python preview.py samples/vid1.mp4 --width 80 --no-ai-guidance
 .venv/bin/python wallpaper.py samples/img1.jpg --width 120 --quality detailed

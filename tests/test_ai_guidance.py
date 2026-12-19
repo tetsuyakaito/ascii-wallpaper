@@ -525,3 +525,23 @@ def test_preview_guided_source_tolerates_directional_profiles_charset_mismatch(t
     assert source.engine._base is base_cells
     assert frame.width == engine.width and frame.height == engine.height
     assert source.engine.strength_map[1][3] < source.engine.strength_map[0][0]
+
+
+def test_cli_guidance_requires_explicit_opt_in_even_with_key(monkeypatch) -> None:
+    import sys
+    from types import SimpleNamespace
+    import wallpaper
+    import preview
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    monkeypatch.setitem(sys.modules, "cv2", SimpleNamespace())
+    for get_parser in (preview.make_parser, wallpaper.make_parser):
+        parser = get_parser()
+        default = parser.parse_args(["samples/vid1.mp4"])
+        local = parser.parse_args(["samples/vid1.mp4", "--no-ai-guidance"])
+        enabled = parser.parse_args(["samples/vid1.mp4", "--ai-guidance"])
+        assert not wallpaper._cache_ai_enabled(default)
+        assert not wallpaper._cache_ai_enabled(local)
+        assert wallpaper._cache_ai_enabled(enabled)
+        with pytest.raises(SystemExit):
+            parser.parse_args(["samples/vid1.mp4", "--ai-guidance", "--no-ai-guidance"])

@@ -268,6 +268,7 @@ def resolve_quality(
     is_video: bool = False,
     glyph_only: bool = False,
     background_fill: bool = False,
+    text_only: bool = False,
 ) -> RenderPreset:
     """Return a validated preset; best detail for stills, balanced for video."""
     if quality is None:
@@ -278,6 +279,12 @@ def resolve_quality(
     preset = PRESETS[quality]
     # The project's signature look is colored glyph ink on an empty
     # background. Per-cell fill is an explicit opt-in.
+    if text_only:
+        if background_fill:
+            raise ValueError("Text-only rendering cannot paint cell backgrounds.")
+        return replace(
+            preset, glyph_set="ascii", charset=PRINTABLE_ASCII, background_fill=False
+        )
     paint = bool(background_fill) and not glyph_only
     return replace(preset, background_fill=paint)
 
