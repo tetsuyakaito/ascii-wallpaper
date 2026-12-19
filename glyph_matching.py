@@ -512,12 +512,6 @@ def _match_with_numpy(
         patches = strip.reshape(
             metric_height, width, metric_width, 3
         ).transpose(1, 0, 2, 3).reshape(width, pixel_count, 3)
-        full_strip = np.asarray(target.crop((
-            0, y * cell_height, width * cell_width, (y + 1) * cell_height
-        )), dtype=np.float32)
-        full_patches = full_strip.reshape(
-            cell_height, width, cell_width, 3
-        ).transpose(1, 0, 2, 3).reshape(width, full_pixel_count, 3)
         if background_grid is not None:
             row_background = background_grid[y]
         else:
@@ -645,11 +639,13 @@ def _match_with_numpy(
                 * family_penalty_rows
             )
 
+        # The initial minima are independent. Find them in one NumPy call;
+        # preserve the original left-to-right tie-breaks below.
+        best_indices = scores.argmin(axis=1).tolist()
         selected_indices: list[int] = []
         previous_character = None
-        for x in range(width):
+        for x, best_index in enumerate(best_indices):
             row_scores = scores[x]
-            best_index = int(np.argmin(row_scores))
             best_score = float(row_scores[best_index])
             selected_index = best_index
 
@@ -689,6 +685,12 @@ def _match_with_numpy(
             fitted_colors = None
         else:
             color_started = time.perf_counter()
+            full_strip = np.asarray(target.crop((
+                0, y * cell_height, width * cell_width, (y + 1) * cell_height
+            )), dtype=np.float32)
+            full_patches = full_strip.reshape(
+                cell_height, width, cell_width, 3
+            ).transpose(1, 0, 2, 3).reshape(width, full_pixel_count, 3)
             selected = selected_indices
             selected_masks = masks_full[selected]
             full_difference = full_patches - row_background[:, None, :]
@@ -704,7 +706,7 @@ def _match_with_numpy(
             )
             fitted_colors = np.rint(
                 np.clip(row_background + fitted_adjustments, 0.0, 255.0)
-            ).astype(np.uint8)
+            ).astype(np.uint8).tolist()
             color_reconstruction_seconds += time.perf_counter() - color_started
 
         row_output: list[converter.RenderedCell] = []
@@ -713,7 +715,7 @@ def _match_with_numpy(
             if fitted_colors is None:
                 foreground = monochrome
             else:
-                fitted_color = tuple(int(channel) for channel in fitted_colors[x])
+                fitted_color = tuple(fitted_colors[x])
                 foreground = (
                     quantize_rgb(fitted_color)
                     if color_mode == "256color" and quantize_rgb is not None

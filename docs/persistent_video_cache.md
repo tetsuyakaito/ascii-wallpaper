@@ -48,6 +48,13 @@ Older entries do not alias v4 output, so the first launch rebuilds the variant.
 
 ## First render and cache playback
 
+The first build is CPU-heavy because each frame is converted and scored against
+the calibrated glyphs. NumPy is a normal runtime dependency for matching glyph
+masks efficiently. An existing environment without it still reads a usable cache
+without rebuilding; a cache miss warns before falling back to the much slower
+Python matcher. Installing the current requirements enables the fast path.
+Playback does not match glyph masks or depend on NumPy.
+
 On a miss, the engine resolves the render preset (video defaults to
 `balanced`), applies its optional auto-levels and unsharp enhancement, calibrates
 the preset's glyph atlas once, decodes the source incrementally, runs

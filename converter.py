@@ -283,7 +283,26 @@ def _map_brightness_to_glyph_levels(
     brightness = min(255.0, max(0.0, brightness))
     densest, lightest = levels[0][1], levels[-1][1]
     target = densest + (lightest - densest) * (brightness / 255.0)
-    return min(levels, key=lambda item: abs(item[1] - target))[0]
+    # Densities descend. Only the two neighbors of the insertion point
+    # can win; exact ties still prefer the earlier (denser) level.
+    left, right = 0, len(levels)
+    while left < right:
+        middle = (left + right) // 2
+        if levels[middle][1] > target:
+            left = middle + 1
+        else:
+            right = middle
+    if left == 0:
+        return levels[0][0]
+    previous, count = left - 1, len(levels)
+    above_error = abs(levels[previous][1] - target)
+    if left < count and abs(levels[left][1] - target) < above_error:
+        return levels[left][0]
+    # Preserve the first minimum even if extremely close custom densities
+    # on the upper side round to the same error at floating-point precision.
+    while previous and abs(levels[previous - 1][1] - target) == above_error:
+        previous -= 1
+    return levels[previous][0]
 
 
 def calculate_character_aspect_ratio(
@@ -327,6 +346,11 @@ def adjust_luminance(
     _validate_adjustment(contrast, "Contrast")
     _validate_positive_finite(gamma, "Gamma")
 
+    return _adjust_luminance(luminance, brightness, contrast, gamma)
+
+
+def _adjust_luminance(luminance: float, brightness: float, contrast: float, gamma: float) -> float:
+    """Tone arithmetic for already-validated samples and settings."""
     value = min(255.0, max(0.0, luminance))
     value = min(255.0, max(0.0, value * brightness))
     value = min(255.0, max(0.0, 127.5 + (value - 127.5) * contrast))
@@ -463,13 +487,17 @@ def _prepare_ascii_image(
 
     image = resize_image(source_image, output_width, char_aspect_ratio)
     pixels = image.load()
+    # The RGB Pillow resize guarantees byte channels; validate options once
+    # above rather than revalidating this known input and the same factors
+    # for every cell on a frame. Keep the Rec.601 and tone arithmetic intact.
     luminance_matrix: list[list[float]] = []
     for y in range(image.height):
         luminance_row: list[float] = []
         for x in range(image.width):
-            luminance = calculate_luminance(pixels[x, y])
+            red, green, blue = pixels[x, y]
+            luminance = 0.299 * red + 0.587 * green + 0.114 * blue
             luminance_row.append(
-                adjust_luminance(luminance, brightness, contrast, gamma)
+                _adjust_luminance(luminance, brightness, contrast, gamma)
             )
         luminance_matrix.append(luminance_row)
 
@@ -559,13 +587,16 @@ def convert_image_to_cells(
         gamma, dither, glyph_coverage,
     )
     pixels = resized.load()
+    unadjusted = saturation == brightness == contrast == gamma == 1.0
     cells: list[list[RenderedCell]] = []
     for y, glyph_row in enumerate(glyph_rows):
         row = []
         for x, character in enumerate(glyph_row):
-            rgb = adjust_rgb_color(
-                pixels[x, y], saturation, brightness, contrast, gamma
-            )
+            rgb = pixels[x, y]
+            # With identity controls the tone path rounds back to the same
+            # byte channels. Avoid three no-op tone passes per video cell.
+            if not unadjusted:
+                rgb = adjust_rgb_color(rgb, saturation, brightness, contrast, gamma)
             row.append(RenderedCell(character, *rgb))
         cells.append(row)
     return cells

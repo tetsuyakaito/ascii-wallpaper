@@ -423,6 +423,16 @@ def _run_cached_video(
     identity = cache.identify(args.source, settings)
     entry = None if args.rebuild_cache else cache.lookup(identity)
     if entry is None:
+        try:
+            import numpy  # noqa: F401
+        except ImportError:
+            print(
+                "NumPy is unavailable. This cache build will use the much slower "
+                "Python matcher. To enable the fast path, stop with Ctrl+C and "
+                "run: .venv/bin/python -m pip install -r requirements.txt",
+                file=sys.stderr,
+                flush=True,
+            )
         print(
             f"Pre-rendering {source_width}×{source_height} video "
             f"to {resolution[0]}×{resolution[1]} "

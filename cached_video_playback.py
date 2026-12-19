@@ -12,7 +12,7 @@ import math
 import time
 from typing import Any, Callable
 
-from video_source import VideoFrame, VideoSource, VideoSourceError
+from video_source import RasterVideoFrame, VideoFrame, VideoSource, VideoSourceError
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +93,12 @@ class CachedVideoPlayback:
         self.max_catch_up_frames = max_catch_up_frames
         self._clock = clock
         self._sleeper = sleeper
+        decode_raster = getattr(source, "next_raster_frame", None)
+        render_raster = getattr(renderer, "render_rgb_raster", None)
+        self._render_rgb_raster = (
+            render_raster if callable(decode_raster) and callable(render_raster) else None
+        )
+        self._decoder = decode_raster if self._render_rgb_raster else lambda: next(self.source)
         self.paused = False
         self._paused_at: float | None = None
         self._origin: float | None = None
@@ -130,10 +136,10 @@ class CachedVideoPlayback:
         self.paused = False
         self._paused_at = None
 
-    def _decode_next(self) -> VideoFrame | None:
+    def _decode_next(self) -> VideoFrame | RasterVideoFrame | None:
         started = self._clock()
         try:
-            frame = next(self.source)
+            frame = self._decoder()
         except StopIteration:
             frame = None
         finally:
@@ -144,7 +150,7 @@ class CachedVideoPlayback:
             self._last_timestamp = frame.timestamp
         return frame
 
-    def _loop_source(self) -> VideoFrame | None:
+    def _loop_source(self) -> VideoFrame | RasterVideoFrame | None:
         if not self.loop or self._first_timestamp is None:
             return None
         if self._loop_duration <= 0:
@@ -155,7 +161,7 @@ class CachedVideoPlayback:
         self._loop_offset += self._loop_duration
         return self._decode_next()
 
-    def _next_frame(self) -> VideoFrame | None:
+    def _next_frame(self) -> VideoFrame | RasterVideoFrame | None:
         frame = self._decode_next()
         return self._loop_source() if frame is None else frame
 
@@ -204,13 +210,15 @@ class CachedVideoPlayback:
             or max_frames < 1
         ):
             raise ValueError("Maximum frame count must be positive or None.")
-        if self._origin is None:
-            self._origin = self._clock()
         local_count = 0
         try:
             pending = self._next_frame()
             if pending is None:
                 raise VideoSourceError("Cached video contains no decodable frames.")
+            # Opening/prerolling the decoder can take a frame interval or more.
+            # Start the media clock only after the first frame is available.
+            if self._origin is None:
+                self._origin = self._clock()
             while pending is not None and (max_frames is None or local_count < max_frames):
                 if not self.renderer.process_events():
                     break
@@ -218,6 +226,7 @@ class CachedVideoPlayback:
                     pending = self._next_frame()
                     if pending is None:
                         break
+                    self._origin = self._clock()
                     continue
                 if self.paused:
                     self._sleeper(0.01)
@@ -242,7 +251,12 @@ class CachedVideoPlayback:
                     skipped += 1
 
                 displayed_at = self._clock()
-                self.renderer.render_raster_image(selected.image)
+                if isinstance(selected, RasterVideoFrame):
+                    self._render_rgb_raster(
+                        selected.pixels, selected.width, selected.height, selected.row_stride
+                    )
+                else:
+                    self.renderer.render_raster_image(selected.image)
                 completed = self._clock()
                 self._display_times.append(max(0.0, completed - displayed_at))
                 self._latencies.append(max(0.0, completed - self._deadline(selected.timestamp)))

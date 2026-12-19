@@ -12,6 +12,7 @@ dependencies = [
     "pygame-ce==2.5.8",
     "Pillow==13.0.0",
     "av==19.1.0",
+    "numpy>=1.26,<3",
 ]
 
 [project.optional-dependencies]

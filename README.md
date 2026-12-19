@@ -105,6 +105,12 @@ details, benchmarks, and limitations.
 
 ## Linux wallpaper mode
 
+The first video run does the ASCII conversion on the CPU; later runs reuse
+the finished raster rather than converting again. NumPy is now included in the
+normal dependencies and speeds up glyph matching. Existing environments
+without it will warn before their next cache build; update them once with
+`.venv/bin/python -m pip install -r requirements.txt`.
+
 Run the same command on any screen. On a 1920×1200 laptop the wallpaper
 uses a 1920×1200 canvas by default, not a stretched 1920×1080 frame. The
 whole source stays in view: a 16:10 image fits the panel; a 16:9 video has

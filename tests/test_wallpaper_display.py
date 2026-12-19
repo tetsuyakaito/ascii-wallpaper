@@ -118,7 +118,8 @@ def test_clear_video_cache_exits_without_creating_a_desktop_surface(
     assert "Removed 0 cached file(s)" in capsys.readouterr().out
 
 
-def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch) -> None:
+def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch, capsys) -> None:
+    import builtins
     import cached_video_playback
     import video_source
     import wallpaper
@@ -180,6 +181,14 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
         captured_settings.update(kwargs)
         return {"ai_guidance": False}
 
+    original_import = builtins.__import__
+
+    def without_numpy(name, *args, **kwargs):
+        if name == "numpy":
+            raise AssertionError("a cache hit must not load the glyph matching library")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_numpy)
     monkeypatch.setattr(video_source, "VideoSource", Source)
     monkeypatch.setattr(wallpaper, "PreRenderedVideoCache", Cache)
     monkeypatch.setattr(wallpaper, "make_render_settings", fake_settings)
@@ -194,6 +203,7 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
     result = wallpaper._run_cached_video(args, Renderer())
 
     assert result.frames_rendered == 1
+    assert "NumPy is unavailable" not in capsys.readouterr().err
     from render_presets import resolve_quality
 
     video_preset = resolve_quality(None, is_video=True)
@@ -206,6 +216,7 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
 def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
     monkeypatch, capsys, graphics
 ) -> None:
+    import builtins
     import cached_video_playback
     import video_source
     import wallpaper
@@ -288,6 +299,14 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
         captured["build_kwargs"] = kwargs
         return entry, stats, False
 
+    original_import = builtins.__import__
+
+    def without_numpy(name, *args, **kwargs):
+        if name == "numpy":
+            raise ImportError("simulated old environment")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_numpy)
     monkeypatch.setattr(video_source, "VideoSource", Source)
     monkeypatch.setattr(wallpaper, "PreRenderedVideoCache", Cache)
     monkeypatch.setattr(wallpaper, "make_render_settings", fake_settings)
@@ -314,7 +333,10 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
     assert captured["build_kwargs"]["render_preset"] == preset
     assert captured["build_args"][4].charset == preset.charset
     assert Cache.instances[0].identities[0]["render"]["background_fill"] is False
-    assert f"Calibrated 1 {preset.glyph_set} glyphs" in capsys.readouterr().out
+    logs = capsys.readouterr()
+    assert f"Calibrated 1 {preset.glyph_set} glyphs" in logs.out
+    assert "much slower Python matcher" in logs.err
+    assert "pip install -r requirements.txt" in logs.err
 
 
 def test_video_cache_identity_includes_quality_and_glyph_only(tmp_path) -> None:

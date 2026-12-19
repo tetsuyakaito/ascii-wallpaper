@@ -429,7 +429,16 @@ class WallpaperRenderer:
             raise ValueError("Raster image dimensions must be positive.")
         self._set_rgb_pixels(image.tobytes(), width, height)
 
-    def _set_rgb_pixels(self, pixels: bytes, width: int, height: int) -> None:
+    def render_rgb_raster(
+        self, pixels: bytes, width: int, height: int, row_stride: int
+    ) -> None:
+        """Present RGB pixels directly, retaining any FFmpeg row padding."""
+        if not self._closed:
+            self._set_rgb_pixels(pixels, width, height, row_stride=row_stride)
+
+    def _set_rgb_pixels(
+        self, pixels: bytes, width: int, height: int, *, row_stride: int | None = None
+    ) -> None:
         if (
             not isinstance(width, int)
             or isinstance(width, bool)
@@ -442,8 +451,15 @@ class WallpaperRenderer:
         if not isinstance(pixels, (bytes, bytearray, memoryview)):
             raise TypeError("RGB frame pixels must be a bytes-like object.")
         pixel_bytes = bytes(pixels)
-        if len(pixel_bytes) != width * height * 3:
-            raise ValueError("RGB frame pixel data does not match its dimensions.")
+        if row_stride is None:
+            row_stride = width * 3
+        if (
+            not isinstance(row_stride, int)
+            or isinstance(row_stride, bool)
+            or row_stride < width * 3
+            or len(pixel_bytes) != row_stride * height
+        ):
+            raise ValueError("RGB frame pixel data does not match its dimensions or stride.")
         self._pixbuf = self._GdkPixbuf.Pixbuf.new_from_bytes(
             self._GLib.Bytes.new(pixel_bytes),
             self._GdkPixbuf.Colorspace.RGB,
@@ -451,7 +467,7 @@ class WallpaperRenderer:
             8,
             width,
             height,
-            width * 3,
+            row_stride,
         )
         self._drawing_area.queue_draw()
         self._drain_gtk_events()

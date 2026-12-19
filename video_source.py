@@ -1,6 +1,6 @@
 """Incremental video decoding through PyAV/FFmpeg.
 
-Only the current decoded frame is converted to Pillow RGB. Frame PTS values
+The current frame can be returned as a Pillow image or packed RGB. Frame PTS values
 are retained as seconds; the source never accumulates decoded frames.
 """
 
@@ -33,6 +33,15 @@ class VideoFrame:
     timestamp: float
     index: int
     timestamp_estimated: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class RasterVideoFrame:
+    pixels: bytes
+    width: int
+    height: int
+    row_stride: int
+    timestamp: float
 
 
 class VideoSource:
@@ -113,7 +122,7 @@ class VideoSource:
     def __iter__(self) -> VideoSource:
         return self
 
-    def __next__(self) -> VideoFrame:
+    def _read_frame(self) -> tuple[Any, float, bool]:
         if self._closed or self._decoder is None or self._stream is None:
             raise StopIteration
         try:
@@ -139,13 +148,35 @@ class VideoSource:
                 raise VideoSourceError(
                     f"Frame {self._index} in {self.path} has no presentation timestamp."
                 )
+        return decoded, timestamp, estimated
+
+    def __next__(self) -> VideoFrame:
+        decoded, timestamp, estimated = self._read_frame()
         try:
-            image = decoded.to_image().convert("RGB")
+            image = decoded.to_image()
+            if image.mode != "RGB":
+                image = image.convert("RGB")
         except Exception as error:
             raise VideoSourceError(
                 f"Could not convert decoded frame {self._index} to RGB: {error}"
             ) from error
         frame = VideoFrame(image, timestamp, self._index, estimated)
+        self._index += 1
+        return frame
+
+    def next_raster_frame(self) -> RasterVideoFrame:
+        """Decode directly to RGB bytes for a stride-aware display, without Pillow."""
+        decoded, timestamp, _estimated = self._read_frame()
+        try:
+            rgb = decoded.reformat(format="rgb24")
+            plane = rgb.planes[0]
+            frame = RasterVideoFrame(
+                bytes(plane), rgb.width, rgb.height, plane.line_size, timestamp
+            )
+        except Exception as error:
+            raise VideoSourceError(
+                f"Could not convert decoded frame {self._index} to RGB: {error}"
+            ) from error
         self._index += 1
         return frame
 

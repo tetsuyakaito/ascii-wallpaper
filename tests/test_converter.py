@@ -565,3 +565,37 @@ def test_color_utils_rejects_boolean_channels() -> None:
             color_utils.xterm256_color_index(rgb)
         with pytest.raises(ValueError):
             converter.rgb_to_256_color_index(rgb)
+
+
+def test_calibrated_lookup_matches_linear_reference_at_density_boundaries():
+    from fractions import Fraction
+
+    levels = [("@", 0.875), ("#", 0.625), ("*", 0.5), (".", 0.125), (" ", 0.0)]
+    for level in range(-1, 1022):
+        value = float(Fraction(level, 4))
+        clamped = min(255.0, max(0.0, value))
+        target = levels[0][1] + (levels[-1][1] - levels[0][1]) * (clamped / 255.0)
+        expected = min(levels, key=lambda item: abs(item[1] - target))[0]
+        assert converter._map_brightness_to_glyph_levels(value, levels) == expected
+
+
+def test_unadjusted_video_cells_keep_exact_resized_rgb_and_reference_glyphs():
+    from PIL import Image
+
+    image = Image.new("RGB", (4, 2))
+    image.putdata([(0, 0, 0), (1, 2, 128), (254, 255, 1), (25, 124, 51),
+                   (255, 255, 255), (16, 15, 14), (122, 128, 9), (254, 254, 254)])
+    charset = "@#:. "
+    density = dict(zip(charset, (0.9, 0.72, 0.44, 0.1, 0.0)))
+    aspect = 1.0
+    result = converter.convert_image_to_cells(
+        image, output_width=4, charset=charset, char_aspect_ratio=aspect,
+        glyph_coverage=density,
+    )
+    samples = list(converter.resize_image(image, 4, aspect).get_flattened_data())
+    levels = converter._calibrated_glyph_levels(charset, density)
+    for sample, cell in zip(samples, (cell for row in result for cell in row)):
+        brightness = converter.adjust_luminance(converter.calculate_luminance(sample))
+        target = levels[0][1] + (levels[-1][1] - levels[0][1]) * (brightness / 255.0)
+        expected = min(levels, key=lambda item: abs(item[1] - target))[0]
+        assert (cell.character, cell.red, cell.green, cell.blue) == (expected, *sample)
