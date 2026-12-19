@@ -68,6 +68,12 @@ the source timestamps, frame count, and target raster size.
 
 ## First render and cache playback
 
+Dark, sparse videos can build faster without switching quality modes. The
+renderer skips glyph scoring or ink fitting only where it has already found
+an exact blank result. On Pillow 13.0.0 it also skips sharpening margins
+that are entirely black. These shortcuts keep the normal cache key and its
+existing cache entries. No extra flags or GPU dependencies are needed.
+
 The first build is CPU-heavy because each frame is converted and scored against
 the calibrated glyphs. NumPy is a normal runtime dependency for matching glyph
 masks efficiently. An existing environment without it still reads a usable cache

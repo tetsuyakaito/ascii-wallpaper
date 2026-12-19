@@ -300,3 +300,64 @@ def test_glyph_atlas_cache_reuses_the_active_font_calibration(monkeypatch) -> No
         assert all(entry.rendered_size[0] > 0 for entry in first.entries)
     finally:
         renderer.close()
+
+
+def test_sparse_black_glyphs_keep_dense_candidates_and_tie_behavior() -> None:
+    """Exercise sparse rows without changing order or prior/diversity winners."""
+    from dataclasses import replace
+    import random
+    from types import SimpleNamespace
+    from glyph_matching import _match_with_numpy
+    np = pytest.importorskip("numpy")
+
+    entries = (
+        replace(_entry("|", bytes((0, 255, 0, 255)), 0.5), texture=0.25),
+        replace(_entry("-", bytes((0, 0, 255, 255)), 0.5), texture=0.25),
+        replace(_entry(" ", bytes(4), 0), coherence=0),
+    )
+    atlas = GlyphAtlas(entries, (2, 2), "test", 12, True)
+    rng = random.Random(12)
+    width, height = 47, 15
+    image = Image.new("RGB", (width * 2, height * 2))
+    pixels = image.load()
+    for y in range(1, height):
+        for x in range(width):
+            if rng.random() < 0.17:
+                for dy in range(2):
+                    for dx in range(2):
+                        pixels[2*x + dx, 2*y + dy] = tuple(rng.randrange(256) for _ in range(3))
+    cells = [[converter.RenderedCell(" ", 0, 0, 0) for _ in range(width)] for _ in range(height)]
+    prior = [[rng.choice(atlas.charset) for _ in row] for row in cells]
+    pref = [[rng.choice(atlas.charset) for _ in row] for row in cells]
+    directions = [
+        [SimpleNamespace(angle=rng.random()*math.pi, coherence=rng.random()) for _ in row]
+        for row in cells
+    ]
+
+    def match(tiebreak):
+        return _match_with_numpy(
+            image, cells, atlas, np, (0, 0, 0), "truecolor", (255, 255, 255),
+            None, directions, pref, prior, 0.0005, 0.003, {},
+            paint_background=False, coverage_tiebreak=tiebreak,
+        )
+
+    exact = match(0.0)
+    # A negative sentinel disables the shortcut yet still adds no cost.
+    assert exact == match(-1.0)
+    assert all(cell == converter.RenderedCell(" ", 0, 0, 0) for cell in exact[0])
+    assert any(cell.character != " " for row in exact for cell in row)
+
+
+def test_sparse_blank_tie_falls_back_for_custom_glyph_metrics() -> None:
+    from dataclasses import replace
+
+    pytest.importorskip("numpy")
+    entries = (
+        _entry("|", bytes((0, 255, 0, 255)), 0.5),
+        replace(_entry(" ", bytes(4), 0), coherence=0),
+    )
+    atlas = GlyphAtlas(entries, (2, 2), "test", 12, True)
+    image = Image.new("RGB", (2, 2), (0, 0, 0))
+    result, _ = match_image_cells(image, [[converter.RenderedCell(" ", 0, 0, 0)]], atlas)
+    # Custom '|' texture is zero too: normal first-minimum order wins.
+    assert result[0][0].character == "|"

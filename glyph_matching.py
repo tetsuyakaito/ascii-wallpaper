@@ -505,11 +505,37 @@ def _match_with_numpy(
             ], dtype=np.float32)
             for family in _GUIDANCE_FAMILIES
         }
+    luma_weights = np.asarray(_LUMA_WEIGHTS, dtype=np.float32)
+    # A zero-energy probe has a zero dot at every cell: use 1 as its
+    # divisor instead of allocating a masked divide output on every row.
+    # For atlas bytes the smallest nonzero alpha squared is (1/255)^2,
+    # well above the denominator threshold.
+    safe_denominators = np.where(denominators > 1e-8, denominators, 1.0)
+    blank_index = entry_indices.get(" ")
+    blank_cell = converter.RenderedCell(" ", *background)
+    # A cell whose metric pixels exactly equal its fixed canvas has zero
+    # RGB error for every glyph: no ink can improve it. The blank is the
+    # unique best match only if other masks have a positive texture cost
+    # and no external guidance/density preference can change the result.
+    can_skip_blank = (
+        color_mode == "truecolor" and background == (0, 0, 0)
+        and not fill_background and not paint_background and guidance_grid is None and density_penalty == 0.0 and coverage_tiebreak >= 0.0
+        and blank_index is not None and denominators[blank_index] == 0.0
+        and full_denominators[blank_index] == 0.0
+        and glyph_texture[blank_index] == 0.0 and glyph_coherence[blank_index] == 0.0
+        and glyph_coverage[blank_index] == 0.0
+        # A conservative gap also makes float approximations of cosine
+        # irrelevant to the unique blank winner.
+        and np.all(np.delete(glyph_texture, blank_index) >= 1e-5)
+        and np.all(np.abs(glyph_angles) <= math.pi * 2) and np.isfinite(glyph_texture).all()
+        and np.all((glyph_coherence >= 0) & (glyph_coherence <= 1))
+        and np.all((glyph_coverage >= 0) & (glyph_coverage <= 1))
+    )
+    metric_pixels = np.asarray(metric_target)
+    full_pixels = None
     for y in range(height):
-        strip = np.asarray(metric_target.crop((
-            0, y * metric_height, width * metric_width, (y + 1) * metric_height
-        )), dtype=np.float32)
-        patches = strip.reshape(
+        strip = metric_pixels[y * metric_height:(y + 1) * metric_height]
+        patches = strip.astype(np.float32).reshape(
             metric_height, width, metric_width, 3
         ).transpose(1, 0, 2, 3).reshape(width, pixel_count, 3)
         if background_grid is not None:
@@ -517,16 +543,51 @@ def _match_with_numpy(
         else:
             row_background = np.broadcast_to(background_array, (width, 3))
         difference = patches - row_background[:, None, :]
-        # One BLAS GEMM for all candidates: stack the three colour channels
-        # along rows so the 350+ glyph atlas stays cache-efficient.
+        direction_angles = direction_confidence = None
+        if directions is not None:
+            direction_angles = np.asarray(
+                [float(cell.angle) for cell in directions[y]], dtype=np.float32
+            )
+            direction_confidence = np.asarray(
+                [float(cell.coherence) for cell in directions[y]], dtype=np.float32
+            )
+        score_background = row_background
+        scored_columns = None
+        if can_skip_blank and (
+            direction_angles is None or (
+                np.isfinite(direction_angles).all() and np.isfinite(direction_confidence).all()
+                and np.all(np.abs(direction_angles) <= math.pi * 2)
+                and np.all((direction_confidence >= 0) & (direction_confidence <= 1))
+            )
+        ):
+            active = np.any(difference != 0, axis=(1, 2))
+            if not active.any():
+                output.append([blank_cell] * width)
+                continue
+            if not active.all():
+                scored_columns = np.flatnonzero(active)
+        # Keep the same full-row multiplication shape on partly blank rows.
+        # Different shapes can route to different BLAS kernels and round a
+        # close glyph tie differently. The expensive scores and ink fitting
+        # below still skip the proven blank cells.
         dot = (
             difference.transpose(0, 2, 1).reshape(width * 3, pixel_count)
             @ masks_transposed
         ).reshape(width, 3, glyph_count).transpose(0, 2, 1)
+        luma = patches @ luma_weights
+        if scored_columns is not None:
+            dot = dot[scored_columns]
+            difference = difference[scored_columns]
+            luma = luma[scored_columns]
+            score_background = row_background[scored_columns]
+            if direction_angles is not None:
+                direction_angles = direction_angles[scored_columns]
+                direction_confidence = direction_confidence[scored_columns]
+        score_width = len(difference)
         squared_difference = (difference * difference).sum(axis=(1, 2))
 
         if color_mode == "monochrome":
-            mono_adjustment = np.asarray(monochrome, dtype=np.float32)[None, :] - row_background
+            mono_adjustment = np.asarray(monochrome, dtype=np.float32)[None, :] - score_background
             scores = (
                 squared_difference[:, None]
                 - 2.0 * np.einsum("ngc,nc->ng", dot, mono_adjustment)
@@ -534,14 +595,10 @@ def _match_with_numpy(
                 * np.einsum("nc,nc->n", mono_adjustment, mono_adjustment)[:, None]
             )
         else:
-            fitted = np.divide(
-                dot,
-                denominators[None, :, None],
-                out=np.zeros_like(dot),
-                where=denominators[None, :, None] > 1e-8,
-            )
-            fitted = np.clip(
-                fitted, -row_background[:, None, :], 255.0 - row_background[:, None, :]
+            fitted = dot / safe_denominators[None, :, None]
+            np.clip(
+                fitted, -score_background[:, None, :],
+                255.0 - score_background[:, None, :], out=fitted,
             )
             scores = (
                 squared_difference[:, None]
@@ -549,9 +606,8 @@ def _match_with_numpy(
                 + denominators[None, :] * np.einsum("ngc,ngc->ng", fitted, fitted)
             )
 
-        luma = patches @ np.asarray(_LUMA_WEIGHTS, dtype=np.float32)
         cell_luma = np.mean(luma, axis=1) / 255.0
-        luma = luma.reshape(width, metric_height, metric_width)
+        luma = luma.reshape(score_width, metric_height, metric_width)
         gx = np.zeros_like(luma)
         gy = np.zeros_like(luma)
         if metric_width > 1:
@@ -594,13 +650,7 @@ def _match_with_numpy(
             )
         scores += 0.025 * coherence[:, None] * glyph_coherence[None, :] * angle_error
         scores += 0.012 * np.abs(target_texture[:, None] - glyph_texture[None, :])
-        if directions is not None:
-            direction_angles = np.asarray(
-                [float(directions[y][x].angle) for x in range(width)], dtype=np.float32
-            )
-            direction_confidence = np.asarray(
-                [float(directions[y][x].coherence) for x in range(width)], dtype=np.float32
-            )
+        if direction_angles is not None:
             direction_error = 0.5 * (
                 1.0 - np.cos(2.0 * (direction_angles[:, None] - glyph_angles[None, :]))
             )
@@ -641,21 +691,26 @@ def _match_with_numpy(
 
         # The initial minima are independent. Find them in one NumPy call;
         # preserve the original left-to-right tie-breaks below.
-        best_indices = scores.argmin(axis=1).tolist()
+        winning_indices = scores.argmin(axis=1).tolist()
+        if scored_columns is None:
+            positions = range(width)
+        else:
+            positions = [-1] * width
+            for score_index, column in enumerate(scored_columns.tolist()):
+                positions[column] = score_index
         selected_indices: list[int] = []
         previous_character = None
-        for x, best_index in enumerate(best_indices):
-            row_scores = scores[x]
-            best_score = float(row_scores[best_index])
+        for x, position in enumerate(positions):
+            best_index = blank_index if position == -1 else winning_indices[position]
             selected_index = best_index
 
-            # A flat filled cell reconstructs exactly with the blank glyph.
-            # Never let prior/preferred/diversity tie-breaks turn that clean
-            # background into checkerboard ink (animation would expose it).
+            # A blank winner may not be replaced by a neighbor or prior.
             if entries[best_index].character == " ":
                 selected_indices.append(selected_index)
                 previous_character = " "
                 continue
+            row_scores = scores[position]
+            best_score = float(row_scores[best_index])
 
             prior = priors[y][x] if priors is not None else None
             preferred_character = preferred[y][x] if preferred is not None else None
@@ -685,28 +740,37 @@ def _match_with_numpy(
             fitted_colors = None
         else:
             color_started = time.perf_counter()
-            full_strip = np.asarray(target.crop((
-                0, y * cell_height, width * cell_width, (y + 1) * cell_height
-            )), dtype=np.float32)
-            full_patches = full_strip.reshape(
-                cell_height, width, cell_width, 3
-            ).transpose(1, 0, 2, 3).reshape(width, full_pixel_count, 3)
-            selected = selected_indices
-            selected_masks = masks_full[selected]
-            full_difference = full_patches - row_background[:, None, :]
-            full_dot = (
-                full_difference * selected_masks[:, :, None]
-            ).sum(axis=1)
-            fitted_denominators = full_denominators[selected]
-            fitted_adjustments = np.divide(
-                full_dot.astype(np.float64),
-                fitted_denominators[:, None].astype(np.float64),
-                out=np.zeros_like(full_dot, dtype=np.float64),
-                where=fitted_denominators[:, None] > 1e-8,
-            )
-            fitted_colors = np.rint(
-                np.clip(row_background + fitted_adjustments, 0.0, 255.0)
-            ).astype(np.uint8).tolist()
+            final_indices = np.asarray(selected_indices)
+            fitted_denominators = full_denominators[final_indices]
+            ink_columns = np.flatnonzero(fitted_denominators > 1e-8)
+            if len(ink_columns):
+                if full_pixels is None:
+                    full_pixels = np.asarray(target)
+                full_strip = full_pixels[y * cell_height:(y + 1) * cell_height]
+                full_patches = full_strip.reshape(
+                    cell_height, width, cell_width, 3
+                ).transpose(1, 0, 2, 3)
+                selected_masks = masks_full[final_indices[ink_columns]]
+                full_background = row_background[ink_columns]
+                full_difference = (
+                    full_patches[ink_columns].reshape(-1, full_pixel_count, 3)
+                    - full_background[:, None, :]
+                )
+                full_dot = (
+                    full_difference * selected_masks[:, :, None]
+                ).sum(axis=1)
+                fitted_adjustments = (
+                    full_dot.astype(np.float64)
+                    / fitted_denominators[ink_columns, None].astype(np.float64)
+                )
+                fitted = np.rint(
+                    np.clip(full_background + fitted_adjustments, 0.0, 255.0)
+                ).astype(np.uint8)
+                fitted_colors = row_background.astype(np.uint8)
+                fitted_colors[ink_columns] = fitted
+                fitted_colors = fitted_colors.tolist()
+            else:
+                fitted_colors = row_background.astype(np.uint8).tolist()
             color_reconstruction_seconds += time.perf_counter() - color_started
 
         row_output: list[converter.RenderedCell] = []

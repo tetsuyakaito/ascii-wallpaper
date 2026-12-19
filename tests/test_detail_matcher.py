@@ -490,3 +490,21 @@ def test_text_only_preserves_quality_but_excludes_graphics() -> None:
         resolve_quality("detailed", text_only=True, background_fill=True)
     with pytest.raises(ValueError, match="cannot use graphics"):
         resolve_quality("detailed", text_only=True, graphics_glyphs=True)
+
+
+@pytest.mark.parametrize("radius", [0.4, 1.0, 1.4, 2.5, 4.0])
+@pytest.mark.parametrize("position", [(19, 23), (0, 0), (195, 140), None])
+def test_sparse_unsharp_matches_pillow_full_frame(radius, position):
+    import random
+    from PIL import Image, ImageFilter
+    from render_presets import _sharpen_rgb
+
+    source = Image.new("RGB", (224, 160))
+    if position is not None:
+        rng = random.Random(83)
+        patch = Image.new("RGB", (29, 20))
+        patch.putdata([tuple(rng.randrange(256) for _ in range(3)) for _ in range(29*20)])
+        source.paste(patch, position)
+    expected = source.filter(ImageFilter.UnsharpMask(radius=radius, percent=125, threshold=3))
+    actual = _sharpen_rgb(source.copy(), radius, 125)
+    assert actual.tobytes() == expected.tobytes()

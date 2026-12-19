@@ -7,9 +7,10 @@ video-cache identities agree on glyph repertoire and tone handling.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+import math
 from typing import Literal
 
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageFilter, ImageOps, __version__ as _PILLOW_VERSION
 
 
 GlyphSetName = Literal["ascii", "extended", "braille"]
@@ -290,6 +291,36 @@ def resolve_quality(
     return replace(preset, background_fill=paint)
 
 
+def _sharpen_rgb(
+    rgb: Image.Image, radius: float, percent: int, threshold: int = 3
+) -> Image.Image:
+    """Sharpen sparse RGB frames without processing their pure black margins."""
+    mask = ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)
+    # This optimization relies on Pillow 13.0.0's compact-support Gaussian
+    # approximation (three extended box passes) with boundary replication.
+    # Keep the ordinary full-frame path on unverified builds/parameters.
+    if _PILLOW_VERSION != "13.0.0" or not 0.0 < radius <= 4.0 or percent < 0:
+        return rgb.filter(mask)
+    bounds = rgb.getbbox()
+    if bounds is None:
+        return rgb
+    left, top, right, bottom = bounds
+    width, height = rgb.size
+    padding = 8 + 6 * math.ceil(radius)
+    area = (
+        max(0, left - padding), max(0, top - padding),
+        min(width, right + padding), min(height, bottom + padding),
+    )
+    if (area[2] - area[0]) * (area[3] - area[1]) >= width * height * 0.70:
+        return rgb.filter(mask)
+    # Clone/paste only after sharpening. Pixels outside the region are
+    # exactly black: subtracting a nonnegative blur cannot brighten black.
+    # Inside the nonblack box, padding preserves every contributing sample.
+    # A crop touching an image edge preserves that original edge as well.
+    rgb.paste(rgb.crop(area).filter(mask), area[:2])
+    return rgb
+
+
 def enhance_image(image: Image.Image, preset: RenderPreset | None) -> Image.Image:
     """Apply deterministic tone/local-contrast enhancement before matching."""
     if preset is None:
@@ -298,13 +329,7 @@ def enhance_image(image: Image.Image, preset: RenderPreset | None) -> Image.Imag
     if preset.auto_levels:
         rgb = ImageOps.autocontrast(rgb, cutoff=(0.5, 0.5), preserve_tone=True)
     if preset.unsharp_percent > 0 and preset.unsharp_radius > 0:
-        rgb = rgb.filter(
-            ImageFilter.UnsharpMask(
-                radius=preset.unsharp_radius,
-                percent=preset.unsharp_percent,
-                threshold=3,
-            )
-        )
+        rgb = _sharpen_rgb(rgb, preset.unsharp_radius, preset.unsharp_percent)
     return rgb
 
 
