@@ -1116,3 +1116,26 @@ def test_16_10_grid_uses_extra_rows_for_matching_content_and_preserves_widescree
     wide = calculate_wallpaper_grid((1920, 1080), size, cell)
     bars = (size[1] - wide[1] * cell[1]) / 2
     assert abs(bars - 60) <= cell[1]
+
+
+@pytest.mark.parametrize("source,extra", [
+    ("image.png", []),
+    ("video.mp4", ["--live"]),
+    ("video.mp4", ["--clear-cache"]),
+    ("video.mp4", ["--graphics-glyphs"]),
+    ("video.mp4", ["--background-fill"]),
+    ("video.mp4", ["--ai-guidance"]),
+])
+def test_quick_build_rejects_incompatible_modes_before_opening_desktop(
+    source, extra, monkeypatch, capsys
+):
+    import wallpaper
+
+    monkeypatch.setattr(
+        wallpaper, "WallpaperRenderer",
+        lambda *args, **kwargs: pytest.fail("invalid flags must not open the desktop"),
+    )
+    with pytest.raises(SystemExit) as error:
+        wallpaper.main([source, "--quick-build", *extra])
+    assert error.value.code == 2
+    assert "--quick-build" in capsys.readouterr().err

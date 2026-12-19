@@ -38,6 +38,7 @@ py-modules = [
     "converter",
     "glyph_matching",
     "preview",
+    "quick_video",
     "render_presets",
     "renderer",
     "scene_guidance",

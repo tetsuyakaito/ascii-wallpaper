@@ -759,3 +759,60 @@ def test_cached_playback_ignores_invalid_source_timing_metadata() -> None:
     ).run(max_frames=4)
     assert stats.frames_rendered == 4
     assert [frame.getpixel((0, 0))[0] for frame in renderer.frames] == [0, 1, 2, 0]
+
+
+def test_quick_build_keeps_frame_count_timing_and_standard_cache_identity(
+    tmp_path, vfr_video, monkeypatch,
+):
+    import builtins
+    import video_analysis
+    from video_cache import QUICK_GLYPH_MATCHER_VERSION
+
+    def forbid_directions(*args, **kwargs):
+        pytest.fail("quick build must not do temporal, spatial, or shape scoring")
+
+    monkeypatch.setattr(video_analysis, "VideoFrameAnalyzer", forbid_directions)
+    cache = PreRenderedVideoCache(tmp_path / "cache")
+    atlas = _atlas()
+    font = tmp_path / "font.ttf"
+    font.write_bytes(b"test")
+    args = dict(
+        source_size=(32, 24), grid_size=(16, 12), output_resolution=(32, 24),
+        font_path=font, font_size=12, antialias=True, cell_size=(2, 2),
+        charset=atlas.charset, color_mode="truecolor", background_color=(0, 0, 0),
+        monochrome_color=(230, 230, 230), char_aspect_ratio=1, width_override=None,
+    )
+    standard = make_render_settings(**args)
+    assert standard == make_render_settings(**args, quick_build=False)
+    original_import = builtins.__import__
+
+    def without_acceleration(name, *args, **kwargs):
+        if name in ("numpy", "cv2"):
+            pytest.fail("the quick render path must not require NumPy or OpenCV")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", without_acceleration)
+    quick = make_render_settings(**args, quick_build=True)
+    assert quick["glyphs"]["matcher"] == QUICK_GLYPH_MATCHER_VERSION
+    assert not quick["temporal_stability"]["enabled"] and not quick["direction"]["enabled"]
+    identity = cache.identify(vfr_video, quick)
+    assert identity.key != cache.identify(vfr_video, standard).key
+
+    renderer = CellRecordingRenderer()
+    entry, stats, hit = build_pre_rendered_video(cache, identity, quick, renderer, atlas)
+    assert hit is False and stats.frames == 4
+    assert stats.direction_seconds == stats.glyph_matching_seconds == 0
+    assert len(renderer.cell_frames) == 4
+    assert all(
+        32 <= ord(cell.character) <= 126 and cell.background is None
+        for frame in renderer.cell_frames for row in frame for cell in row
+    )
+    assert entry.metadata["rendered_rgb_sha256"] == renderer.digest.hexdigest()
+    with VideoSource(entry.video_path) as output:
+        frames = list(output)
+    assert [f.timestamp for f in frames] == pytest.approx([0, 0.1, 0.3, 0.4], abs=0.00051)
+    assert [f.image.size for f in frames] == [(32, 24)] * 4
+    cached, _, hit = build_pre_rendered_video(
+        cache, identity, quick, RasterRenderer(fail=True), None,
+    )
+    assert hit and cached.video_path == entry.video_path

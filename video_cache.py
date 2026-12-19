@@ -40,6 +40,7 @@ PRE_RENDER_RESOLUTION = (1920, 1080)
 # local estimate. Older caches must never alias the corrected output.
 CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v4"
 GLYPH_MATCHER_VERSION = "font-atlas-pixel-and-direction-v4"
+QUICK_GLYPH_MATCHER_VERSION = "font-atlas-cell-luminance-v1"
 # RGB H.264 at CRF 0 is lossless. It preserves rendered pixels while using
 # inter-frame compression, which is smaller and faster than PNG-in-AVI.
 VIDEO_ENCODER = "libx264rgb"
@@ -350,6 +351,7 @@ def make_render_settings(
     ai_guidance_enabled: bool = False,
     ai_model: str | None = None,
     render_preset: RenderPreset | None = None,
+    quick_build: bool = False,
 ) -> dict[str, Any]:
     """Build the complete, stable set of options that affect cached pixels.
 
@@ -359,12 +361,14 @@ def make_render_settings(
     cache identities.
     """
     font_file = Path(font_path).resolve()
-    try:
-        import cv2
+    flow_backend = "disabled"
+    if not quick_build:
+        try:
+            import cv2
 
-        flow_backend = f"opencv-{cv2.__version__}"
-    except ImportError:
-        flow_backend = "no-opencv"
+            flow_backend = f"opencv-{cv2.__version__}"
+        except ImportError:
+            flow_backend = "no-opencv"
     return {
         "algorithm_version": CACHE_ALGORITHM_VERSION,
         "source_dimensions": list(source_size),
@@ -380,7 +384,7 @@ def make_render_settings(
         },
         "glyphs": {
             "charset": charset,
-            "matcher": GLYPH_MATCHER_VERSION,
+            "matcher": QUICK_GLYPH_MATCHER_VERSION if quick_build else GLYPH_MATCHER_VERSION,
         },
         "color": {
             "mode": color_mode,
@@ -396,9 +400,9 @@ def make_render_settings(
         "render": (
             render_preset.as_metadata() if render_preset is not None else None
         ),
-        "direction": {"enabled": True, "algorithm": "structure-tensor-v1"},
+        "direction": {"enabled": not quick_build, "algorithm": "structure-tensor-v1"},
         "temporal_stability": {
-            "enabled": True,
+            "enabled": not quick_build,
             "flow_backend": flow_backend,
             "algorithm": "farneback-cell-warp-v1",
         },
@@ -586,6 +590,7 @@ def build_pre_rendered_video(
         if render_preset is not None
         else _render_preset_from_settings(settings)
     )
+    quick_build = settings.get("glyphs", {}).get("matcher") == QUICK_GLYPH_MATCHER_VERSION
     if glyph_atlas is not None:
         requested_chars = settings.get("glyphs", {}).get("charset")
         if isinstance(requested_chars, str) and (
@@ -621,6 +626,10 @@ def build_pre_rendered_video(
                 cached.video_path.stat().st_size, 0, 0, 0, 0,
             )
             return cached, empty, True
+        if quick_build and (glyph_atlas is None or guidance_worker is not None):
+            raise VideoCacheError(
+                "Quick cache builds require an ASCII atlas and cannot use AI guidance."
+            )
         _cleanup_temporary_files(identity.source_directory)
 
         temporary_path = identity.source_directory / (
@@ -646,8 +655,6 @@ def build_pre_rendered_video(
         ai_last_submit = -float("inf")
         ai_latencies: deque[float] = deque(maxlen=60)
         try:
-            from renderer import rgb_to_xterm256
-            from video_analysis import VideoFrameAnalyzer
             if guidance_worker is not None:
                 from ai_guidance import scene_signature, signature_difference
 
@@ -671,28 +678,42 @@ def build_pre_rendered_video(
                 stream.codec_context.pix_fmt = VIDEO_PIXEL_FORMAT
                 stream.codec_context.options = {"crf": "0", "preset": "ultrafast"}
                 stream.time_base = Fraction(1, 1000)
-                analyzer = VideoFrameAnalyzer(
-                    output_width=output_width,
-                    char_aspect_ratio=char_aspect,
-                    # The full atlas can omit unsupported or duplicate glyphs,
-                    # while the converter's legacy brightness palette requires
-                    # every default character. Final per-cell selection below
-                    # uses the calibrated atlas, so keep this first-pass map on
-                    # the converter's compatible built-in palette.
-                    glyph_coverage=None,
-                    temporal_stability=True,
-                    directional_rendering=True,
-                    color_reconstruction=bool(settings["color"]["reconstruction"]),
-                    glyph_atlas=glyph_atlas,
-                    background_color=background,
-                    color_mode=color_mode,
-                    monochrome_color=monochrome,
-                    quantize_rgb=rgb_to_xterm256,
-                    render_preset=active_render_preset,
-                )
-                active_guidance_worker = (
-                    guidance_worker if analyzer.flow_backend is not None else None
-                )
+                if quick_build:
+                    from quick_video import QuickVideoConverter
+
+                    analyzer = None
+                    quick_converter = QuickVideoConverter(
+                        tuple(settings["output_grid"]), glyph_atlas,
+                        active_render_preset, background, color_mode, monochrome,
+                    )
+                    active_guidance_worker = None
+                else:
+                    from renderer import rgb_to_xterm256
+                    from video_analysis import VideoFrameAnalyzer
+
+                    quick_converter = None
+                    analyzer = VideoFrameAnalyzer(
+                        output_width=output_width,
+                        char_aspect_ratio=char_aspect,
+                        # The full atlas can omit unsupported or duplicate glyphs,
+                        # while the converter's legacy brightness palette requires
+                        # every default character. Final per-cell selection below
+                        # uses the calibrated atlas, so keep this first-pass map on
+                        # the converter's compatible built-in palette.
+                        glyph_coverage=None,
+                        temporal_stability=True,
+                        directional_rendering=True,
+                        color_reconstruction=bool(settings["color"]["reconstruction"]),
+                        glyph_atlas=glyph_atlas,
+                        background_color=background,
+                        color_mode=color_mode,
+                        monochrome_color=monochrome,
+                        quantize_rgb=rgb_to_xterm256,
+                        render_preset=active_render_preset,
+                    )
+                    active_guidance_worker = (
+                        guidance_worker if analyzer.flow_backend is not None else None
+                    )
                 if guidance_worker is not None and active_guidance_worker is None:
                     print(
                         "AI scene guidance needs the existing OpenCV optical-flow support; "
@@ -748,11 +769,17 @@ def build_pre_rendered_video(
                     if frame_count == 0 and active_guidance_worker is not None:
                         submit_guidance(source_frame.image, source_frame.index, force=True)
 
-                    cells = analyzer.convert(source_frame.image)
-                    conversion_seconds += analyzer.conversion_ms / 1000
-                    direction_seconds += max(0.0, analyzer.analysis_ms) / 1000
-                    glyph_seconds += analyzer.glyph_matching_ms / 1000
-                    color_seconds += analyzer.color_reconstruction_ms / 1000
+                    if quick_converter is not None:
+                        conversion_started = time.perf_counter()
+                        cells = quick_converter.convert(source_frame.image)
+                        conversion_seconds += time.perf_counter() - conversion_started
+                    else:
+                        assert analyzer is not None
+                        cells = analyzer.convert(source_frame.image)
+                        conversion_seconds += analyzer.conversion_ms / 1000
+                        direction_seconds += max(0.0, analyzer.analysis_ms) / 1000
+                        glyph_seconds += analyzer.glyph_matching_ms / 1000
+                        color_seconds += analyzer.color_reconstruction_ms / 1000
 
                     if active_guidance_worker is not None:
                         result = active_guidance_worker.take_latest()

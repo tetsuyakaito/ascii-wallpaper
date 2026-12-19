@@ -46,6 +46,18 @@ source at the same path or a relevant render setting creates a different cache
 key. Cache version v4 fixes ink-only matching against the actual canvas.
 Older entries do not alias v4 output, so the first launch rebuilds the variant.
 
+## Faster optional first build
+
+Pass `--quick-build` to use each cell's average color and a calibrated printable
+ASCII density lookup. It keeps the same display-sized canvas, font grid, lossless
+cache validation, and source frame timestamps. It skips shape/edge matching and
+optical flow, which trades fine detail and temporal smoothness for speed. It never
+fills cell backgrounds. `--width`, font and color options, and preset tone
+controls still apply. Quick builds don't require NumPy or OpenCV; `--live`,
+`--clear-cache`, `--graphics-glyphs`, `--background-fill`, and `--ai-guidance`
+cannot be combined with it. The cache key distinguishes quick builds without
+changing the normal cache identity.
+
 ## First render and cache playback
 
 The first build is CPU-heavy because each frame is converted and scored against

@@ -105,6 +105,17 @@ details, benchmarks, and limitations.
 
 ## Linux wallpaper mode
 
+To prioritize the first video build, add `--quick-build`:
+
+```sh
+.venv/bin/python wallpaper.py samples/vid1.mp4 --quick-build
+```
+
+Quick builds keep the native resolution, full grid, original frame timing, and
+colored printable ASCII. They choose glyphs by brightness instead of matching
+stroke direction and fine shapes. Text detail is simpler and can change more
+between frames. Quick and regular builds have separate, reusable caches.
+
 The first video run does the ASCII conversion on the CPU; later runs reuse
 the finished raster rather than converting again. NumPy is now included in the
 normal dependencies and speeds up glyph matching. Existing environments

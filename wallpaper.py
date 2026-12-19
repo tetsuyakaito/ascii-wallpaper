@@ -107,6 +107,10 @@ def make_parser() -> argparse.ArgumentParser:
         "--clear-cache", action="store_true",
         help="Remove generated video cache entries for this source and exit",
     )
+    parser.add_argument(
+        "--quick-build", action="store_true",
+        help="Build a faster video cache with simpler printable ASCII; no shape matching.",
+    )
     ai_mode = parser.add_mutually_exclusive_group()
     ai_mode.add_argument(
         "--ai-guidance", action="store_true",
@@ -149,6 +153,15 @@ def main(argv: list[str] | None = None) -> int:
     is_video = args.source.suffix.lower() in VIDEO_SUFFIXES
     if (args.rebuild_cache or args.live or args.clear_cache) and not is_video:
         parser.error("--rebuild-cache, --live, and --clear-cache apply to video inputs")
+    if args.quick_build:
+        if not is_video or args.live or args.clear_cache:
+            parser.error(
+                "--quick-build requires cached video playback, not an image, --live, or --clear-cache"
+            )
+        if args.graphics_glyphs or args.background_fill or args.ai_guidance:
+            parser.error(
+                "--quick-build cannot be combined with --graphics-glyphs, --background-fill, or --ai-guidance"
+            )
     try:
         preset = resolve_quality(
             args.quality,
@@ -198,6 +211,12 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
 
+        if args.quick_build:
+            print(
+                "Quick build: simpler text detail; original frame count and timing.",
+                flush=True,
+            )
+
         def request_stop(_signum, _frame) -> None:
             nonlocal stop_requested
             stop_requested = True
@@ -225,6 +244,8 @@ def main(argv: list[str] | None = None) -> int:
                     args, renderer, set_cache_build_active, preset
                 )
             except VideoEncoderUnavailableError as error:
+                if args.quick_build:
+                    raise
                 print(
                     f"{error} Falling back to live video playback.",
                     file=sys.stderr,
@@ -375,6 +396,7 @@ def _run_cached_video(
             graphics_glyphs=bool(getattr(args, "graphics_glyphs", False)),
         )
     cache = PreRenderedVideoCache()
+    quick_build = bool(getattr(args, "quick_build", False))
     char_aspect = converter.calculate_character_aspect_ratio(*renderer.cell_metrics)
     with VideoSource(args.source) as source:
         source_size = (source.metadata.width, source.metadata.height)
@@ -419,20 +441,22 @@ def _run_cached_video(
         ai_guidance_enabled=_cache_ai_enabled(args),
         ai_model=_cache_ai_model(args),
         render_preset=preset,
+        quick_build=quick_build,
     )
     identity = cache.identify(args.source, settings)
     entry = None if args.rebuild_cache else cache.lookup(identity)
     if entry is None:
-        try:
-            import numpy  # noqa: F401
-        except ImportError:
-            print(
-                "NumPy is unavailable. This cache build will use the much slower "
-                "Python matcher. To enable the fast path, stop with Ctrl+C and "
-                "run: .venv/bin/python -m pip install -r requirements.txt",
-                file=sys.stderr,
-                flush=True,
-            )
+        if not quick_build:
+            try:
+                import numpy  # noqa: F401
+            except ImportError:
+                print(
+                    "NumPy is unavailable. This cache build will use the much slower "
+                    "Python matcher. To enable the fast path, stop with Ctrl+C and "
+                    "run: .venv/bin/python -m pip install -r requirements.txt",
+                    file=sys.stderr,
+                    flush=True,
+                )
         print(
             f"Pre-rendering {source_width}×{source_height} video "
             f"to {resolution[0]}×{resolution[1]} "
@@ -453,8 +477,9 @@ def _run_cached_video(
                 f"{'on' if preset.background_fill else 'off'}.",
                 flush=True,
             )
-            guidance_worker = make_guidance_worker(
-                disabled=not bool(settings["ai_guidance"])
+            guidance_worker = (
+                None if quick_build else
+                make_guidance_worker(disabled=not bool(settings["ai_guidance"]))
             )
             if guidance_worker is not None:
                 print(
