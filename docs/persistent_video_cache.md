@@ -1,14 +1,15 @@
 # Persistent pre-rendered video playback
 
 Video wallpaper mode converts each source frame once, stores the finished
-1920×1080 raster video as lossless RGB H.264 in Matroska, and reuses it on later
-launches. Image wallpaper mode and `preview.py` retain their existing playback
-paths and also honor the same render presets and `--glyph-only` option.
+raster at the selected display size as lossless RGB H.264 in Matroska, and
+reuses it on later launches with matching settings. Image wallpaper mode
+and `preview.py` do not use the video cache.
 
 ## Use
 
 ```sh
 .venv/bin/python wallpaper.py samples/vid1.mp4
+.venv/bin/python wallpaper.py samples/vid1.mp4 --render-size 1920x1080
 .venv/bin/python wallpaper.py samples/vid1.mp4 --quality balanced
 .venv/bin/python wallpaper.py samples/vid1.mp4 --quality detailed --graphics-glyphs
 .venv/bin/python wallpaper.py samples/vid1.mp4 --rebuild-cache
@@ -17,7 +18,13 @@ paths and also honor the same render presets and `--glyph-only` option.
 ```
 
 The first command builds the cache on a miss, then plays it through the
-existing GTK X11/Wayland wallpaper surface. A later launch reuses the file.
+existing GTK X11/Wayland wallpaper surface. A later launch at the same size
+reuses the file. On a 1920×1200 laptop the default target is 1920×1200. Switching from
+1920×1080 builds a separate variant; it does not delete your old cache.
+An explicit `--render-size 1920x1080` can therefore reuse an existing
+1920×1080 cache if the source and other render settings match. Two monitors
+with the same target size do not need separate variants.
+
 `--rebuild-cache` makes a fresh version; `--live` bypasses the cache and uses
 the existing cell-frame playback path; `--clear-cache` removes generated
 entries for that source. `--width`, `--font-size`, `--font-path`, `--color-mode`,
@@ -30,8 +37,8 @@ raster pixels and therefore do not create duplicate cache entries.
 Cache files live under
 `$XDG_CACHE_HOME/ascii-wallpaper/pre-rendered/`, or
 `~/.cache/ascii-wallpaper/pre-rendered/` when `XDG_CACHE_HOME` is unset. Each
-source path gets its own directory. A content SHA-256, font hash, output grid,
-font and glyph settings, selected render preset/quality, per-cell background
+source path gets its own directory. A content SHA-256, font hash, output
+dimensions and grid, font and glyph settings, selected preset, per-cell background
 fill mode (`--glyph-only` or default), color and background, fit mode,
 algorithm versions (including the matcher version), optional flow backend, and
 AI mode/model form the cache identity. Source hashing is chunked. A changed
@@ -49,7 +56,8 @@ per-cell background/foreground colors against the original frame, rasterizes
 with the same Pygame font renderer, and encodes each finished RGB frame. With
 `--glyph-only`, cell backgrounds are left transparent instead of painted; the
 preset's glyph repertoire and enhancement still apply. The output grid is
-calculated for 1920×1080; manual `--width` remains available. Source timestamps
+calculated from the resolved render size and cell metrics; manual `--width`
+still controls the number of ASCII columns. Source timestamps
 are normalized to the first frame and written with a 1 ms Matroska time base.
 Audio is omitted.
 
@@ -114,8 +122,7 @@ cache decodes byte-exactly to those rasters.
 Glyph matching remains the largest stage at 4.87 s for that 30-frame excerpt.
 An explicit `--width 700` on this Full HD display creates roughly 13.6 times
 the cells of the automatic 190×56 grid and can make matching much slower.
-Omitting `--width` uses the font/display-derived grid; the raster remains
-1920×1080.
+The 1920×1080 size reported here is the benchmark target.
 
 The repeatable benchmark is:
 
@@ -247,6 +254,6 @@ The complete measured reports are `output/video_cache/codec_comparison.json`,
   `libx264rgb`. On a build without that encoder, the persistent cache path
   reports the codec error or falls back to live playback; use `--live` or a
   PyAV/FFmpeg build with `libx264rgb` enabled.
-- The cache raster is generated for the fixed 1920×1080 target and presented
-  contain-fitted on the active display; it is not re-rendered at each
-  display's native resolution.
+- The cache raster matches the selected startup size. The compositor fits the
+  running frame without cropping or stretching if the viewport changes.
+  Restart to choose the new native size; no rebuild interrupts playback.

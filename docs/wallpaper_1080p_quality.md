@@ -53,6 +53,11 @@ substantially slower for a full-screen grid. No new dependencies were added;
 Pillow remains the only image-processing dependency for presets and
 enhancement.
 
+Full HD is the benchmark size used below, not a limit on the wallpaper canvas.
+On a 1920×1200 screen no flag is needed to use the extra height. A source
+with a different aspect ratio stays centered and uncropped; it is not
+stretched to fill the panel. See [screen sizing](linux_wallpaper_mode.md#screen-size-and-aspect-ratio).
+
 ## Usage
 
 ```sh

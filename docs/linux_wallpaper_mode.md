@@ -50,6 +50,21 @@ support depends on the active window manager honoring desktop window hints.
 Multi-monitor placement, compositor-specific wallpaper portals, autostart,
 and service management are outside this minimal mode.
 
+## Screen size and aspect ratio
+
+Wallpaper uses the primary monitor, or the first monitor if there is no
+primary. Its render size is selected at startup, separately from the GTK
+window size in desktop coordinates. On Niri, a matching output mode gives
+the native pixel size even with fractional scaling. Otherwise GTK monitor
+geometry and its integer scale factor supply the target.
+
+A 1920×1200 panel gets a 1920×1200 render, with no special flags. The
+source keeps its proportions: 16:9 video is centered with margins above and
+below on this 16:10 panel. `--render-size 1920x1080` chooses a fixed raster
+instead, without changing the desktop resolution. `--width 80` chooses 80
+ASCII columns, not 80 screen pixels. If you switch display modes during
+playback, restart to regenerate the grid at the new native size.
+
 ## Manual check performed
 
 On the current Wayland session (`XDG_SESSION_TYPE=wayland`, Niri 26.04), the
@@ -84,8 +99,8 @@ commands remain accepted.
 
 Video benchmark results for the glyph-matching path and its 80-column
 trade-offs are documented in
-[`wallpaper_1080p_quality.md`](wallpaper_1080p_quality.md). The automatic
-native FHD path preserves timestamps and drops obsolete frames, but detailed
+[`wallpaper_1080p_quality.md`](wallpaper_1080p_quality.md). The measured
+native Full HD path preserves timestamps and drops obsolete frames, but detailed
 matching remains CPU-intensive and the measured historical ASCII-only path did
 not sustain real-time 30 FPS on the tested machine. Braille and per-cell
 background fitting add further cost. Use `--quality balanced` or `--quality

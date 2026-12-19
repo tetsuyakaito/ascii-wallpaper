@@ -164,6 +164,7 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
             return SimpleNamespace(frames_rendered=1, actual_fps=30.0, dropped_frames=0)
 
     class Renderer:
+        render_size = (1920, 1200)
         cell_metrics = (10, 19)
         font_path = "/test/font.ttf"
         config = SimpleNamespace(
@@ -196,6 +197,7 @@ def test_valid_video_cache_skips_font_calibration_and_cache_builder(monkeypatch)
     from render_presets import resolve_quality
 
     video_preset = resolve_quality(None, is_video=True)
+    assert captured_settings["output_resolution"] == (1920, 1200)
     assert captured_settings["render_preset"] == video_preset
     assert captured_settings["charset"] == video_preset.charset
 
@@ -242,6 +244,7 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
             return None
 
     class Renderer:
+        render_size = (1920, 1200)
         cell_metrics = (8, 16)
         font_path = "/test/font.ttf"
         config = SimpleNamespace(
@@ -304,6 +307,7 @@ def test_cached_video_builds_with_preset_charset_and_glyph_only_settings(
 
     assert result.frames_rendered == 3
     assert renderer.calibrated_charsets == [preset.charset]
+    assert captured["settings_kwargs"]["output_resolution"] == (1920, 1200)
     assert captured["settings_kwargs"]["charset"] == preset.charset
     assert captured["settings_kwargs"]["render_preset"] == preset
     assert captured["settings_kwargs"]["render_preset"].background_fill is False
@@ -448,7 +452,7 @@ def test_render_frame_uses_public_render_frame_rgb_capture_api() -> None:
 
     renderer = object.__new__(WallpaperRenderer)
     renderer._closed = False
-    renderer._window_size = (800, 600)
+    renderer.render_size = renderer._window_size = (800, 600)
     _attach_gtk_stubs(renderer)
     fake = Renderer()
     renderer._renderer = fake
@@ -485,7 +489,7 @@ def test_render_frame_preserves_background_cells_with_larger_font_metrics() -> N
 
     renderer = object.__new__(WallpaperRenderer)
     renderer._closed = False
-    renderer._window_size = (1920, 1080)
+    renderer.render_size = renderer._window_size = (1920, 1080)
     _attach_gtk_stubs(renderer)
     fake = Renderer()
     renderer._renderer = fake
@@ -644,7 +648,10 @@ def test_init_failure_after_window_creation_destroys_window_and_restores_env(
         def main_iteration_do(_blocking):
             return None
 
-    monitor = SimpleNamespace(get_geometry=lambda: SimpleNamespace(width=800, height=600, x=0, y=0))
+    monitor = SimpleNamespace(
+        get_geometry=lambda: SimpleNamespace(width=800, height=600, x=0, y=0),
+        get_scale_factor=lambda: 1,
+    )
     display = SimpleNamespace(get_primary_monitor=lambda: monitor, get_n_monitors=lambda: 1, get_monitor=lambda _i: monitor)
     fake_gdk = SimpleNamespace(
         Display=SimpleNamespace(get_default=lambda: display),
@@ -684,6 +691,8 @@ def test_init_failure_after_window_creation_destroys_window_and_restores_env(
 
 class _FakeLiveRenderer:
     backend = "x11"
+    render_size = (1600, 1200)
+    render_size_source = "test monitor"
     window_size = (800, 600)
     cell_metrics = (8, 16)
     font_path = "/test/font.ttf"
@@ -763,6 +772,8 @@ def _patch_live_wallpaper(monkeypatch, atlas):
 
 class _FakeStaticRenderer:
     backend = "x11"
+    render_size = (1600, 1200)
+    render_size_source = "test monitor"
     window_size = (800, 600)
     cell_metrics = (8, 16)
     font_path = "/test/font.ttf"
@@ -1005,3 +1016,81 @@ def test_unavailable_encoder_falls_back_to_live_playback(monkeypatch, capsys) ->
     assert "glyph_coverage" in created["kwargs"]
     assert created["kwargs"]["glyph_coverage"] == coverage
     assert rendered.closed is True
+
+
+def _output(width, height, *, x=0, logical=(1536, 960), transform="Normal"):
+    return {
+        "current_mode": 0, "modes": [{"width": width, "height": height}],
+        "logical": dict(x=x, y=0, width=logical[0], height=logical[1], transform=transform),
+    }
+
+
+@pytest.mark.parametrize("transform,expected", [
+    ("Normal", (1920, 1200)), ("90", (1200, 1920)),
+    ("Flipped270", (1200, 1920)), ("Flipped", (1920, 1200)),
+])
+def test_niri_matches_selected_active_output_and_applies_rotation(transform, expected):
+    from wallpaper_display import _niri_mode_size
+
+    geometry = SimpleNamespace(x=0, y=0, width=1536, height=960)
+    outputs = {"HDMI-A-1": _output(3840, 2160, x=1536),
+               "off": {"current_mode": None, "logical": None, "modes": []},
+               "eDP-1": _output(1920, 1200, transform=transform)}
+    assert _niri_mode_size(outputs, geometry) == expected
+
+
+def test_niri_ambiguous_or_unusable_modes_do_not_guess():
+    from wallpaper_display import _niri_mode_size
+
+    geometry = SimpleNamespace(x=0, y=0, width=1536, height=960)
+    for outputs in (
+        {"a": _output(1920, 1200), "b": _output(2560, 1600)},
+        {"a": _output(1920, 1200, x=1536), "b": _output(800, 600, x=4096)},
+        {"a": {**_output(1920, 1200), "current_mode": False}},
+        {"a": _output(192000, 1200)}, {"a": _output(1920, 1200, transform="unknown")},
+    ):
+        assert _niri_mode_size(outputs, geometry) is None
+
+
+def test_niri_fractional_native_mode_preferred_else_use_gtk(monkeypatch):
+    import json
+    import subprocess
+    import wallpaper_display as wd
+
+    geometry = SimpleNamespace(x=0, y=0, width=1536, height=960)
+    monitor = SimpleNamespace(get_scale_factor=lambda: 2)
+    def query(args, **kwargs):
+        assert args == ["niri", "msg", "-j", "outputs"] and 0 < kwargs["timeout"] <= 2
+        return SimpleNamespace(stdout=json.dumps({"eDP-1": _output(1920, 1200)}).encode())
+
+    monkeypatch.setattr(wd.subprocess, "run", query)
+    assert wd._native_target(monitor, geometry, niri=True)[0] == (1920, 1200)
+    assert wd._native_target(monitor, geometry, niri=False)[0] == (3072, 1920)
+
+    def unavailable(*args, **kwargs):
+        raise subprocess.TimeoutExpired("niri", 1)
+
+    monkeypatch.setattr(wd.subprocess, "run", unavailable)
+    assert wd._native_target(monitor, geometry, niri=True)[0] == (3072, 1920)
+
+
+def test_render_size_option_is_optional_and_independent_of_columns():
+    parser = make_parser()
+    assert parser.parse_args(["demo.mp4"]).render_size is None
+    args = parser.parse_args(["demo.mp4", "--render-size", "1920x1200", "--width", "80"])
+    assert args.render_size == (1920, 1200) and args.width == 80
+    with pytest.raises(SystemExit):
+        parser.parse_args(["demo.mp4", "--render-size", "0x1200"])
+
+
+def test_16_10_grid_uses_extra_rows_for_matching_content_and_preserves_widescreen():
+    from wallpaper_quality import calculate_wallpaper_grid
+
+    cell = (10, 19)
+    size = (1920, 1200)
+    grid = calculate_wallpaper_grid(size, size, cell)
+    old_grid = calculate_wallpaper_grid(size, (1920, 1080), cell)
+    assert grid[1] > old_grid[1]
+    wide = calculate_wallpaper_grid((1920, 1080), size, cell)
+    bars = (size[1] - wide[1] * cell[1]) / 2
+    assert abs(bars - 60) <= cell[1]

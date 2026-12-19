@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from typing import Any
 
@@ -49,6 +51,73 @@ def contain_geometry(
     offset_x = (viewport_width - image_width * scale) / 2
     offset_y = (viewport_height - image_height * scale) / 2
     return scale, offset_x, offset_y
+
+
+def _usable_size(width, height) -> bool:
+    # Protect SDL/encoder allocations from broken monitor reports or typos;
+    # still allow 8K and long portrait/ultrawide panels.
+    return (
+        type(width) is int and type(height) is int
+        and 0 < width <= 16384 and 0 < height <= 16384
+        and width * height <= 64 * 1024 * 1024
+    )
+
+
+def _niri_mode_size(outputs, geometry) -> tuple[int, int] | None:
+    """Find the selected GTK monitor; never assume the first output is ours."""
+    if not isinstance(outputs, dict):
+        return None
+    active = []
+    for output in outputs.values():
+        if not isinstance(output, dict):
+            continue
+        index, modes, logical = (output.get(k) for k in ("current_mode", "modes", "logical"))
+        if (type(index) is not int or not isinstance(modes, list)
+                or not 0 <= index < len(modes) or not isinstance(logical, dict)):
+            continue
+        active.append((logical, modes[index]))
+    bounds = (geometry.x, geometry.y, geometry.width, geometry.height)
+    matches = [(layout, mode) for layout, mode in active
+               if tuple(layout.get(k) for k in ("x", "y", "width", "height")) == bounds]
+    # Single-output desktops cannot pick the wrong connector, even if GTK
+    # rounds fractional bounds differently from niri.
+    candidates = matches or (active if len(active) == 1 else [])
+    if len(candidates) != 1:
+        return None
+    layout, mode = candidates[0]
+    if not isinstance(mode, dict):
+        return None
+    w, h = mode.get("width"), mode.get("height")
+    if not _usable_size(w, h):
+        return None
+    transform = str(layout.get("transform", "")).lower()
+    if transform in ("90", "270", "flipped90", "flipped270"):
+        return h, w
+    if transform in ("normal", "180", "flipped", "flipped180"):
+        return w, h
+    return None
+
+
+def _native_target(monitor, geometry, *, niri: bool) -> tuple[tuple[int, int], str]:
+    """Resolve pixels for the *same* monitor GTK uses for its desktop surface."""
+    if niri:
+        try:
+            query = subprocess.run(
+                ["niri", "msg", "-j", "outputs"], capture_output=True,
+                check=True, timeout=1.0,
+            )
+            size = _niri_mode_size(json.loads(query.stdout), geometry)
+            if size is not None:
+                return size, "Niri monitor mode"
+        except (OSError, subprocess.SubprocessError, ValueError, UnicodeError):
+            pass  # Optional probe; GTK can still provide a usable target.
+    scale = monitor.get_scale_factor()
+    if type(scale) is not int or scale < 1:
+        scale = 1
+    size = (geometry.width * scale, geometry.height * scale)
+    if not _usable_size(*size):
+        raise WallpaperDisplayError("GTK reported unusable monitor pixels; pass --render-size WIDTHxHEIGHT.")
+    return size, "GTK monitor geometry × scale"
 
 
 def _add_system_python_packages() -> None:
@@ -104,7 +173,9 @@ class WallpaperRenderer:
     opening a fullscreen application window or capturing user input.
     """
 
-    def __init__(self, config: RendererConfig | None = None) -> None:
+    def __init__(
+        self, config: RendererConfig | None = None, *, render_size: tuple[int, int] | None = None
+    ) -> None:
         self.config = config or RendererConfig()
         self._closed = False
         self._running = True
@@ -135,7 +206,18 @@ class WallpaperRenderer:
         if monitor is None:
             raise WallpaperDisplayError("GTK did not find an active display monitor.")
         geometry = monitor.get_geometry()
-        resolution = (max(1, geometry.width), max(1, geometry.height))
+        resolution = (geometry.width, geometry.height)
+        if not _usable_size(*resolution):
+            raise WallpaperDisplayError("GTK reported unusable monitor geometry; no wallpaper window opened.")
+        self._window_size = resolution  # GTK coordinates, not necessarily physical pixels
+        if render_size is None:
+            self.render_size, self.render_size_source = _native_target(
+                monitor, geometry, niri=wayland and bool(os.environ.get("NIRI_SOCKET")),
+            )
+        else:
+            if not _usable_size(*render_size):
+                raise WallpaperDisplayError("Unusable --render-size: maximum 16384 per axis and 64 megapixels.")
+            self.render_size, self.render_size_source = render_size, "manual override"
 
         self._window = self._Gtk.Window()
         try:
@@ -186,7 +268,7 @@ class WallpaperRenderer:
             try:
                 self._renderer = PygameRenderer(
                     RendererConfig(
-                        resolution=resolution,
+                        resolution=self.render_size,
                         font_size=self.config.font_size,
                         font_path=self.config.font_path,
                         background_color=self.config.background_color,
@@ -204,7 +286,6 @@ class WallpaperRenderer:
                     else:
                         os.environ[name] = previous_driver
 
-            self._window_size = resolution
         except BaseException:
             try:
                 self.close()
@@ -290,11 +371,11 @@ class WallpaperRenderer:
 
     def _draw(self, _widget, context, *_args) -> bool:
         pixbuf = self._pixbuf
-        if pixbuf is None:
-            red, green, blue = self.config.background_color
-            context.set_source_rgb(red / 255.0, green / 255.0, blue / 255.0)
-            context.paint()
-        else:
+        # Always clear the entire logical viewport, including letterbox bars.
+        red, green, blue = self.config.background_color
+        context.set_source_rgb(red / 255.0, green / 255.0, blue / 255.0)
+        context.paint()
+        if pixbuf is not None:
             allocation = _widget.get_allocation()
             available_width = max(1, allocation.width)
             available_height = max(1, allocation.height)
@@ -320,8 +401,8 @@ class WallpaperRenderer:
             grid_height = len(rows) * cell_height
             scale = min(
                 1.0,
-                self._window_size[0] / grid_width,
-                self._window_size[1] / grid_height,
+                self.render_size[0] / grid_width,
+                self.render_size[1] / grid_height,
             )
             content_size = (
                 max(1, round(grid_width * scale)),

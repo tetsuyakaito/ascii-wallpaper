@@ -105,12 +105,15 @@ details, benchmarks, and limitations.
 
 ## Linux wallpaper mode
 
-Wallpaper mode chooses a font-calibrated grid that fits the active display by
-default. Supply `--width` to override it:
+Run the same command on any screen. On a 1920×1200 laptop the wallpaper
+uses a 1920×1200 canvas by default, not a stretched 1920×1080 frame. The
+whole source stays in view: a 16:10 image fits the panel; a 16:9 video has
+margins above and below. `--width` controls ASCII columns, not screen pixels.
 
 ```sh
 .venv/bin/python wallpaper.py samples/img2.jpg
 .venv/bin/python wallpaper.py samples/vid1.mp4
+.venv/bin/python wallpaper.py samples/vid1.mp4 --render-size 1920x1080  # fixed raster instead
 .venv/bin/python wallpaper.py samples/vid1.mp4 --width 80
 .venv/bin/python wallpaper.py samples/img2.jpg --quality detailed
 .venv/bin/python wallpaper.py samples/img2.jpg --background-fill
@@ -120,10 +123,11 @@ See [`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for
 the glyph matching pipeline, visual comparisons, and Full HD video benchmark.
 
 Video wallpaper loops by default; pass `--no-loop` to play once. Video mode
-pre-renders a lossless Full HD RGB H.264 cache on first use and reuses it on
-later launches. Use `--rebuild-cache` to regenerate, `--live` to use the
-existing live converter, or `--clear-cache` to remove that video's cached
-variants. Gemini guidance is off unless requested with `--ai-guidance`
+pre-renders lossless RGB H.264 once per target size and render settings.
+The next launch at the same size reuses the cache. Restart after changing
+display modes to select a new native size. Use `--rebuild-cache` to
+regenerate, `--live` to bypass the cache, or `--clear-cache` to remove
+that video's cached variants. Gemini guidance is off unless requested with `--ai-guidance`
 and a configured `GEMINI_API_KEY`. Preview video looping remains opt-in with
 `--loop`. See
 [`docs/persistent_video_cache.md`](docs/persistent_video_cache.md) for codec

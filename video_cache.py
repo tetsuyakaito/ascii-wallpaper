@@ -31,11 +31,9 @@ from render_presets import RenderPreset
 from video_source import VideoSource, VideoSourceError
 
 
-# The raster cache is a fixed 1920x1080 centered-contain canvas. Wallpaper
-# display output is contained inside the active monitor viewport at playback
-# time, so a different monitor resolution or aspect ratio is letterboxed /
-# scaled without distortion and the cache identity stays monitor-independent.
-# Changing the raster resolution requires bumping CACHE_ALGORITHM_VERSION.
+# Historical Full HD reference for benchmarks and external callers, not a
+# wallpaper default. output_resolution is already part of each cache key:
+# the same rendered settings still reuse old lossless 1080p entries.
 PRE_RENDER_RESOLUTION = (1920, 1080)
 # Bumped whenever matcher / direction / guidance output changes cached pixels.
 # v4: ink-only glyphs are fitted against the actual canvas, not an unpainted

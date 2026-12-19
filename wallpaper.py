@@ -21,14 +21,13 @@ import sys
 import converter
 from ai_guidance import DEFAULT_GEMINI_MODEL, GuidedImageFrameSource, make_guidance_worker
 from animation import AnimationEngine
-from cli_utils import VIDEO_SUFFIXES, parse_rgb as preview_rgb
+from cli_utils import VIDEO_SUFFIXES, parse_resolution, parse_rgb as preview_rgb
 from preview import build_animation_engine
 from render_presets import QUALITY_CHOICES, RenderPreset, resolve_quality
 from renderer import RealtimePreview, RendererConfig, rgb_to_xterm256
 from wallpaper_display import WallpaperDisplayError, WallpaperRenderer
 from wallpaper_quality import calculate_wallpaper_grid
 from video_cache import (
-    PRE_RENDER_RESOLUTION,
     PreRenderedVideoCache,
     VideoCacheError,
     VideoEncoderUnavailableError,
@@ -47,6 +46,10 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--fps", type=int, choices=(30, 60), default=60,
         help="Target frame rate for still-image animation (video follows source timestamps).",
+    )
+    parser.add_argument(
+        "--render-size", type=parse_resolution, metavar="WIDTHxHEIGHT",
+        help="Raster target in pixels (default: detect the wallpaper monitor at launch).",
     )
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
@@ -182,9 +185,12 @@ def main(argv: list[str] | None = None) -> int:
                 font_path=args.font_path,
                 background_color=args.background,
                 color_mode=args.color_mode,
-            )
+            ),
+            render_size=args.render_size,
         )
         print(f"Wallpaper backend: {renderer.backend}. Stop with Ctrl+C.", flush=True)
+        width, height = renderer.render_size
+        print(f"Render target: {width}×{height} px ({renderer.render_size_source}).", flush=True)
         print(
             f"Render quality: {preset.name} "
             f"(glyph set: {preset.glyph_set}; "
@@ -263,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
             with VideoSource(args.source) as source:
                 output_width, output_height = calculate_wallpaper_grid(
                     (source.metadata.width, source.metadata.height),
-                    renderer.window_size,
+                    renderer.render_size,
                     renderer.cell_metrics,
                     width_override=args.width,
                 )
@@ -290,7 +296,7 @@ def main(argv: list[str] | None = None) -> int:
             source_image = converter.load_image(args.source)
             output_width, output_height = calculate_wallpaper_grid(
                 source_image.size,
-                renderer.window_size,
+                renderer.render_size,
                 renderer.cell_metrics,
                 width_override=args.width,
             )
@@ -389,16 +395,17 @@ def _run_cached_video(
         or source_frame_rate <= 0
     ):
         source_frame_rate = None
+    resolution = renderer.render_size
     grid = calculate_wallpaper_grid(
         source_size,
-        PRE_RENDER_RESOLUTION,
+        resolution,
         renderer.cell_metrics,
         width_override=args.width,
     )
     settings = make_render_settings(
         source_size=source_size,
         grid_size=grid,
-        output_resolution=PRE_RENDER_RESOLUTION,
+        output_resolution=resolution,
         font_path=renderer.font_path,
         font_size=renderer.config.font_size,
         antialias=renderer.config.antialias,
@@ -418,7 +425,7 @@ def _run_cached_video(
     if entry is None:
         print(
             f"Pre-rendering {source_width}×{source_height} video "
-            f"to {PRE_RENDER_RESOLUTION[0]}×{PRE_RENDER_RESOLUTION[1]} "
+            f"to {resolution[0]}×{resolution[1]} "
             f"({grid[0]}×{grid[1]} ASCII cells), lossless H.264 RGB/MKV. "
             + (
                 "Gemini guidance will be sampled asynchronously for this build."
