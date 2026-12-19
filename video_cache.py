@@ -41,6 +41,7 @@ PRE_RENDER_RESOLUTION = (1920, 1080)
 CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v4"
 GLYPH_MATCHER_VERSION = "font-atlas-pixel-and-direction-v4"
 QUICK_GLYPH_MATCHER_VERSION = "font-atlas-cell-luminance-v1"
+SHARP_GLYPH_MATCHER_VERSION = "font-atlas-shape-shortlist-v1"
 # RGB H.264 at CRF 0 is lossless. It preserves rendered pixels while using
 # inter-frame compression, which is smaller and faster than PNG-in-AVI.
 VIDEO_ENCODER = "libx264rgb"
@@ -352,6 +353,8 @@ def make_render_settings(
     ai_model: str | None = None,
     render_preset: RenderPreset | None = None,
     quick_build: bool = False,
+    sharp_build: bool = False,
+    fit: str = "contain",
 ) -> dict[str, Any]:
     """Build the complete, stable set of options that affect cached pixels.
 
@@ -360,9 +363,15 @@ def make_render_settings(
     decision so quality variants (including ``--glyph-only``) get distinct
     cache identities.
     """
+    if fit not in ("contain", "cover"):
+        raise ValueError("Wallpaper fit must be 'cover' or 'contain'.")
+    if quick_build and sharp_build:
+        raise ValueError("Quick and Sharp builds are mutually exclusive.")
+    if (quick_build or sharp_build) and ai_guidance_enabled:
+        raise ValueError("Quick and Sharp cache builds do not use AI guidance.")
     font_file = Path(font_path).resolve()
     flow_backend = "disabled"
-    if not quick_build:
+    if not (quick_build or sharp_build):
         try:
             import cv2
 
@@ -384,7 +393,10 @@ def make_render_settings(
         },
         "glyphs": {
             "charset": charset,
-            "matcher": QUICK_GLYPH_MATCHER_VERSION if quick_build else GLYPH_MATCHER_VERSION,
+            "matcher": (
+                SHARP_GLYPH_MATCHER_VERSION if sharp_build else
+                QUICK_GLYPH_MATCHER_VERSION if quick_build else GLYPH_MATCHER_VERSION
+            ),
         },
         "color": {
             "mode": color_mode,
@@ -394,17 +406,21 @@ def make_render_settings(
         },
         "geometry": {
             "char_aspect_ratio": char_aspect_ratio,
-            "fit": "centered-contain",
-            "crop": False,
+            # Keep the historical contain identity byte for byte.
+            "fit": "centered-cover-v1" if fit == "cover" else "centered-contain",
+            "crop": fit == "cover",
         },
         "render": (
             render_preset.as_metadata() if render_preset is not None else None
         ),
-        "direction": {"enabled": not quick_build, "algorithm": "structure-tensor-v1"},
+        "direction": {
+            "enabled": not quick_build,
+            "algorithm": "local-glyph-shortlist-v1" if sharp_build else "structure-tensor-v1",
+        },
         "temporal_stability": {
             "enabled": not quick_build,
             "flow_backend": flow_backend,
-            "algorithm": "farneback-cell-warp-v1",
+            "algorithm": "same-cell-near-ties-v1" if sharp_build else "farneback-cell-warp-v1",
         },
         # Cache playback never makes remote API calls. First render may opt in
         # to Gemini; its identity is explicit so guided output never aliases
@@ -579,7 +595,10 @@ def build_pre_rendered_video(
             "PyAV with libx264rgb is required for lossless video caching."
         ) from error
 
+    from wallpaper_quality import cover_cell_raster, cover_source_image
+
     output_resolution = tuple(settings["output_resolution"])
+    cover = settings["geometry"]["fit"] == "centered-cover-v1"
     output_width = int(settings["output_grid"][0])
     char_aspect = float(settings["geometry"]["char_aspect_ratio"])
     background = tuple(settings["color"]["background"])
@@ -590,7 +609,9 @@ def build_pre_rendered_video(
         if render_preset is not None
         else _render_preset_from_settings(settings)
     )
-    quick_build = settings.get("glyphs", {}).get("matcher") == QUICK_GLYPH_MATCHER_VERSION
+    matcher = settings.get("glyphs", {}).get("matcher")
+    quick_build = matcher == QUICK_GLYPH_MATCHER_VERSION
+    sharp_build = matcher == SHARP_GLYPH_MATCHER_VERSION
     if glyph_atlas is not None:
         requested_chars = settings.get("glyphs", {}).get("charset")
         if isinstance(requested_chars, str) and (
@@ -626,9 +647,9 @@ def build_pre_rendered_video(
                 cached.video_path.stat().st_size, 0, 0, 0, 0,
             )
             return cached, empty, True
-        if quick_build and (glyph_atlas is None or guidance_worker is not None):
+        if (quick_build or sharp_build) and (glyph_atlas is None or guidance_worker is not None):
             raise VideoCacheError(
-                "Quick cache builds require an ASCII atlas and cannot use AI guidance."
+                "Quick and Sharp cache builds require an ASCII atlas and cannot use AI guidance."
             )
         _cleanup_temporary_files(identity.source_directory)
 
@@ -678,11 +699,14 @@ def build_pre_rendered_video(
                 stream.codec_context.pix_fmt = VIDEO_PIXEL_FORMAT
                 stream.codec_context.options = {"crf": "0", "preset": "ultrafast"}
                 stream.time_base = Fraction(1, 1000)
-                if quick_build:
-                    from quick_video import QuickVideoConverter
+                if quick_build or sharp_build:
+                    if sharp_build:
+                        from sharp_video import SharpVideoConverter as BuildConverter
+                    else:
+                        from quick_video import QuickVideoConverter as BuildConverter
 
                     analyzer = None
-                    quick_converter = QuickVideoConverter(
+                    build_converter = BuildConverter(
                         tuple(settings["output_grid"]), glyph_atlas,
                         active_render_preset, background, color_mode, monochrome,
                     )
@@ -691,7 +715,7 @@ def build_pre_rendered_video(
                     from renderer import rgb_to_xterm256
                     from video_analysis import VideoFrameAnalyzer
 
-                    quick_converter = None
+                    build_converter = None
                     analyzer = VideoFrameAnalyzer(
                         output_width=output_width,
                         char_aspect_ratio=char_aspect,
@@ -762,20 +786,23 @@ def build_pre_rendered_video(
                     max_timestamp_error = max(max_timestamp_error, timestamp_error)
                     timestamp_digest.update(f"{relative_timestamp:.9f}\n".encode("ascii"))
 
+                    frame_image = source_frame.image
+                    if cover:
+                        frame_image = cover_source_image(frame_image, output_resolution)
                     current_signature = (
-                        scene_signature(source_frame.image)
+                        scene_signature(frame_image)
                         if active_guidance_worker is not None else b""
                     )
                     if frame_count == 0 and active_guidance_worker is not None:
-                        submit_guidance(source_frame.image, source_frame.index, force=True)
+                        submit_guidance(frame_image, source_frame.index, force=True)
 
-                    if quick_converter is not None:
+                    if build_converter is not None:
                         conversion_started = time.perf_counter()
-                        cells = quick_converter.convert(source_frame.image)
+                        cells = build_converter.convert(frame_image)
                         conversion_seconds += time.perf_counter() - conversion_started
                     else:
                         assert analyzer is not None
-                        cells = analyzer.convert(source_frame.image)
+                        cells = analyzer.convert(frame_image)
                         conversion_seconds += analyzer.conversion_ms / 1000
                         direction_seconds += max(0.0, analyzer.analysis_ms) / 1000
                         glyph_seconds += analyzer.glyph_matching_ms / 1000
@@ -813,12 +840,12 @@ def build_pre_rendered_video(
                             ai_guidance_signature = None
                             ai_result_stale = False
                             submit_guidance(
-                                source_frame.image, source_frame.index, force=True
+                                frame_image, source_frame.index, force=True
                             )
                         elif ai_result_stale:
                             ai_result_stale = False
                             submit_guidance(
-                                source_frame.image, source_frame.index, force=True
+                                frame_image, source_frame.index, force=True
                             )
                         elif (
                             ai_guidance_signature is not None
@@ -826,7 +853,7 @@ def build_pre_rendered_video(
                                 current_signature, ai_guidance_signature
                             ) >= 22
                         ):
-                            submit_guidance(source_frame.image, source_frame.index)
+                            submit_guidance(frame_image, source_frame.index)
 
                     from video_playback import VideoPlaybackFrame
 
@@ -835,7 +862,13 @@ def build_pre_rendered_video(
                         tuple(tuple(row) for row in cells),
                     )
                     render_started = time.perf_counter()
-                    raster = renderer.rasterize_frame(playback_frame, output_resolution)
+                    if cover:
+                        raster = cover_cell_raster(
+                            playback_frame, output_resolution,
+                            tuple(settings["font"]["cell_size"]), renderer.rasterize_frame,
+                        )
+                    else:
+                        raster = renderer.rasterize_frame(playback_frame, output_resolution)
                     if raster.mode != "RGB" or raster.size != output_resolution:
                         raise VideoCacheError(
                             "Renderer did not produce an RGB raster at the requested output size."

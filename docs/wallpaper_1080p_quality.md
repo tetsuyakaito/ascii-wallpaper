@@ -55,8 +55,8 @@ enhancement.
 
 Full HD is the benchmark size used below, not a limit on the wallpaper canvas.
 On a 1920×1200 screen no flag is needed to use the extra height. A source
-with a different aspect ratio stays centered and uncropped; it is not
-stretched to fill the panel. See [screen sizing](linux_wallpaper_mode.md#screen-size-and-aspect-ratio).
+with a different aspect ratio is centered and cropped to fill by default;
+use `--fit contain` to see the entire frame. Neither mode stretches pixels. See [screen sizing](linux_wallpaper_mode.md#screen-size-and-aspect-ratio).
 
 ## Usage
 
@@ -72,9 +72,8 @@ stretched to fill the panel. See [screen sizing](linux_wallpaper_mode.md#screen-
 
 The preview command and its default width remain unchanged (`preview.py`
 video looping stays opt-in with `--loop`). Wallpaper mode uses the automatic
-grid by default, supports manual `--width`, and contain-fits the rendered frame
-so the source aspect ratio is preserved. Explicit widths larger than the
-screen are honored and use the renderer's existing fit scale. Both commands
+grid by default and supports manual `--width`. The default `--fit cover`
+uniformly fills the display; `--fit contain` shows the whole frame. Both commands
 accept `--quality` and `--graphics-glyphs`. Video wallpaper uses source
 timestamps rather than the still-image `--fps` flag. It also accepts
 `--font-size`, `--font-path`, `--color-mode`, `--background`, `--speed`, and

@@ -11,8 +11,10 @@ import math
 import sys
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Mapping
+
+from PIL import Image
 
 import converter
 from render_presets import RenderPreset
@@ -84,6 +86,7 @@ class VideoPlayback:
         monochrome_color: tuple[int, int, int] = (230, 230, 230),
         quantize_rgb=None,
         render_preset: RenderPreset | None = None,
+        frame_transform: Callable[[Image.Image], Image.Image] | None = None,
     ) -> None:
         if not isinstance(output_width, int) or isinstance(output_width, bool) or output_width < 1:
             raise ValueError("Output width must be a positive integer.")
@@ -101,6 +104,7 @@ class VideoPlayback:
         self._clock = clock
         self._sleeper = sleeper
         self._convert_frame = convert_frame
+        self._frame_transform = frame_transform
         self.render_preset = render_preset
         if glyph_atlas is not None:
             # The calibrated glyph atlas owns final glyph selection and color
@@ -207,6 +211,8 @@ class VideoPlayback:
         started = self._clock()
         try:
             frame = next(self.source)
+            if self._frame_transform is not None:
+                frame = replace(frame, image=self._frame_transform(frame.image))
         except StopIteration:
             frame = None
         finally:

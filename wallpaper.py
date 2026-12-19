@@ -26,7 +26,11 @@ from preview import build_animation_engine
 from render_presets import QUALITY_CHOICES, RenderPreset, resolve_quality
 from renderer import RealtimePreview, RendererConfig, rgb_to_xterm256
 from wallpaper_display import WallpaperDisplayError, WallpaperRenderer
-from wallpaper_quality import calculate_wallpaper_grid
+from wallpaper_quality import (
+    calculate_wallpaper_grid,
+    cover_source_image,
+    cover_source_size,
+)
 from video_cache import (
     PreRenderedVideoCache,
     VideoCacheError,
@@ -50,6 +54,10 @@ def make_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--render-size", type=parse_resolution, metavar="WIDTHxHEIGHT",
         help="Raster target in pixels (default: detect the wallpaper monitor at launch).",
+    )
+    parser.add_argument(
+        "--fit", choices=("cover", "contain"), default="cover",
+        help="Fill the screen by cropping centered edges (default), or show the whole source.",
     )
     parser.add_argument("--font-size", type=int, default=16)
     parser.add_argument("--font-path", type=Path)
@@ -107,9 +115,14 @@ def make_parser() -> argparse.ArgumentParser:
         "--clear-cache", action="store_true",
         help="Remove generated video cache entries for this source and exit",
     )
-    parser.add_argument(
+    build_methods = parser.add_mutually_exclusive_group()
+    build_methods.add_argument(
         "--quick-build", action="store_true",
         help="Build a faster video cache with simpler printable ASCII; no shape matching.",
+    )
+    build_methods.add_argument(
+        "--sharp-build", action="store_true",
+        help="Build faster while keeping local edges and shaping printable ASCII.",
     )
     ai_mode = parser.add_mutually_exclusive_group()
     ai_mode.add_argument(
@@ -153,14 +166,16 @@ def main(argv: list[str] | None = None) -> int:
     is_video = args.source.suffix.lower() in VIDEO_SUFFIXES
     if (args.rebuild_cache or args.live or args.clear_cache) and not is_video:
         parser.error("--rebuild-cache, --live, and --clear-cache apply to video inputs")
-    if args.quick_build:
+    if args.quick_build or args.sharp_build:
+        build_option = "--sharp-build" if args.sharp_build else "--quick-build"
         if not is_video or args.live or args.clear_cache:
             parser.error(
-                "--quick-build requires cached video playback, not an image, --live, or --clear-cache"
+                f"{build_option} requires cached video, not an image, --live, or --clear-cache"
             )
         if args.graphics_glyphs or args.background_fill or args.ai_guidance:
             parser.error(
-                "--quick-build cannot be combined with --graphics-glyphs, --background-fill, or --ai-guidance"
+                f"{build_option} cannot be combined with --graphics-glyphs, "
+                "--background-fill, or --ai-guidance"
             )
     try:
         preset = resolve_quality(
@@ -200,10 +215,15 @@ def main(argv: list[str] | None = None) -> int:
                 color_mode=args.color_mode,
             ),
             render_size=args.render_size,
+            fit=args.fit,
         )
         print(f"Wallpaper backend: {renderer.backend}. Stop with Ctrl+C.", flush=True)
         width, height = renderer.render_size
-        print(f"Render target: {width}×{height} px ({renderer.render_size_source}).", flush=True)
+        print(
+            f"Render target: {width}×{height} px ({renderer.render_size_source}); "
+            f"fit: {args.fit}.",
+            flush=True,
+        )
         print(
             f"Render quality: {preset.name} "
             f"(glyph set: {preset.glyph_set}; "
@@ -214,6 +234,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.quick_build:
             print(
                 "Quick build: simpler text detail; original frame count and timing.",
+                flush=True,
+            )
+        elif args.sharp_build:
+            print(
+                "Sharp build: edge-aware text; original frame count and timing.",
                 flush=True,
             )
 
@@ -244,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
                     args, renderer, set_cache_build_active, preset
                 )
             except VideoEncoderUnavailableError as error:
-                if args.quick_build:
+                if args.quick_build or args.sharp_build:
                     raise
                 print(
                     f"{error} Falling back to live video playback.",
@@ -288,9 +313,13 @@ def main(argv: list[str] | None = None) -> int:
             from video_source import VideoSource
 
             with VideoSource(args.source) as source:
+                source_size = (source.metadata.width, source.metadata.height)
+                target_size = renderer.render_size
+                if args.fit == "cover":
+                    source_size = cover_source_size(source_size, target_size)
                 output_width, output_height = calculate_wallpaper_grid(
-                    (source.metadata.width, source.metadata.height),
-                    renderer.render_size,
+                    source_size,
+                    target_size,
                     renderer.cell_metrics,
                     width_override=args.width,
                 )
@@ -312,9 +341,15 @@ def main(argv: list[str] | None = None) -> int:
                     color_mode=args.color_mode,
                     monochrome_color=renderer.config.monochrome_color,
                     quantize_rgb=rgb_to_xterm256,
+                    frame_transform=(
+                        (lambda image: cover_source_image(image, target_size))
+                        if args.fit == "cover" else None
+                    ),
                 ).run()
         else:
             source_image = converter.load_image(args.source)
+            if args.fit == "cover":
+                source_image = cover_source_image(source_image, renderer.render_size)
             output_width, output_height = calculate_wallpaper_grid(
                 source_image.size,
                 renderer.render_size,
@@ -397,6 +432,7 @@ def _run_cached_video(
         )
     cache = PreRenderedVideoCache()
     quick_build = bool(getattr(args, "quick_build", False))
+    sharp_build = bool(getattr(args, "sharp_build", False))
     char_aspect = converter.calculate_character_aspect_ratio(*renderer.cell_metrics)
     with VideoSource(args.source) as source:
         source_size = (source.metadata.width, source.metadata.height)
@@ -418,8 +454,12 @@ def _run_cached_video(
     ):
         source_frame_rate = None
     resolution = renderer.render_size
+    fit = getattr(args, "fit", "contain")
+    grid_source_size = (
+        cover_source_size(source_size, resolution) if fit == "cover" else source_size
+    )
     grid = calculate_wallpaper_grid(
-        source_size,
+        grid_source_size,
         resolution,
         renderer.cell_metrics,
         width_override=args.width,
@@ -442,11 +482,13 @@ def _run_cached_video(
         ai_model=_cache_ai_model(args),
         render_preset=preset,
         quick_build=quick_build,
+        **({"sharp_build": True} if sharp_build else {}),
+        **({"fit": fit} if fit == "cover" else {}),
     )
     identity = cache.identify(args.source, settings)
     entry = None if args.rebuild_cache else cache.lookup(identity)
     if entry is None:
-        if not quick_build:
+        if not (quick_build or sharp_build):
             try:
                 import numpy  # noqa: F401
             except ImportError:
@@ -478,7 +520,7 @@ def _run_cached_video(
                 flush=True,
             )
             guidance_worker = (
-                None if quick_build else
+                None if (quick_build or sharp_build) else
                 make_guidance_worker(disabled=not bool(settings["ai_guidance"]))
             )
             if guidance_worker is not None:

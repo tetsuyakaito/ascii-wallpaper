@@ -43,11 +43,15 @@ def contain_geometry(
     image_size: tuple[int, int], viewport_size: tuple[int, int]
 ) -> tuple[float, float, float]:
     """Return centered scale and offsets that show the full frame."""
+    return _fit_geometry(image_size, viewport_size, min)
+
+
+def _fit_geometry(image_size, viewport_size, choose_scale) -> tuple[float, float, float]:
     if any(not isinstance(value, int) or value < 1 for value in (*image_size, *viewport_size)):
         raise ValueError("Image and viewport dimensions must be positive integers.")
     image_width, image_height = image_size
     viewport_width, viewport_height = viewport_size
-    scale = min(viewport_width / image_width, viewport_height / image_height)
+    scale = choose_scale(viewport_width / image_width, viewport_height / image_height)
     offset_x = (viewport_width - image_width * scale) / 2
     offset_y = (viewport_height - image_height * scale) / 2
     return scale, offset_x, offset_y
@@ -174,9 +178,13 @@ class WallpaperRenderer:
     """
 
     def __init__(
-        self, config: RendererConfig | None = None, *, render_size: tuple[int, int] | None = None
+        self, config: RendererConfig | None = None, *,
+        render_size: tuple[int, int] | None = None, fit: str = "contain",
     ) -> None:
         self.config = config or RendererConfig()
+        if fit not in ("contain", "cover"):
+            raise ValueError("Wallpaper fit must be 'cover' or 'contain'.")
+        self._fit = fit
         self._closed = False
         self._running = True
         self._pixbuf = None
@@ -379,9 +387,10 @@ class WallpaperRenderer:
             allocation = _widget.get_allocation()
             available_width = max(1, allocation.width)
             available_height = max(1, allocation.height)
-            scale, x, y = contain_geometry(
+            scale, x, y = _fit_geometry(
                 (pixbuf.get_width(), pixbuf.get_height()),
                 (available_width, available_height),
+                max if getattr(self, "_fit", "contain") == "cover" else min,
             )
             context.save()
             context.translate(x, y)

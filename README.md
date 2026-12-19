@@ -114,7 +114,9 @@ To prioritize the first video build, add `--quick-build`:
 Quick builds keep the native resolution, full grid, original frame timing, and
 colored printable ASCII. They choose glyphs by brightness instead of matching
 stroke direction and fine shapes. Text detail is simpler and can change more
-between frames. Quick and regular builds have separate, reusable caches.
+between frames. Use `--sharp-build` instead to keep local stroke direction
+and detail with a faster shape matcher. Quick, Sharp, and regular builds
+have separate reusable caches.
 
 The first video run does the ASCII conversion on the CPU; later runs reuse
 the finished raster rather than converting again. NumPy is now included in the
@@ -123,15 +125,18 @@ without it will warn before their next cache build; update them once with
 `.venv/bin/python -m pip install -r requirements.txt`.
 
 Run the same command on any screen. On a 1920×1200 laptop the wallpaper
-uses a 1920×1200 canvas by default, not a stretched 1920×1080 frame. The
-whole source stays in view: a 16:10 image fits the panel; a 16:9 video has
-margins above and below. `--width` controls ASCII columns, not screen pixels.
+uses a 1920×1200 canvas by default, not a stretched 1920×1080 frame.
+The default `--fit cover` fills the screen without stretching by cropping
+the sides of a wider source, or the top and bottom of a taller source.
+Use `--fit contain` to keep the whole frame with margins.
+`--width` controls ASCII columns, not screen pixels.
 
 ```sh
 .venv/bin/python wallpaper.py samples/img2.jpg
 .venv/bin/python wallpaper.py samples/vid1.mp4
 .venv/bin/python wallpaper.py samples/vid1.mp4 --render-size 1920x1080  # fixed raster instead
 .venv/bin/python wallpaper.py samples/vid1.mp4 --width 80
+.venv/bin/python wallpaper.py samples/vid1.mp4 --fit contain
 .venv/bin/python wallpaper.py samples/img2.jpg --quality detailed
 .venv/bin/python wallpaper.py samples/img2.jpg --background-fill
 ```

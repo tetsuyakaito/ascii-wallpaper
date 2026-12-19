@@ -21,9 +21,11 @@ The first command builds the cache on a miss, then plays it through the
 existing GTK X11/Wayland wallpaper surface. A later launch at the same size
 reuses the file. On a 1920×1200 laptop the default target is 1920×1200. Switching from
 1920×1080 builds a separate variant; it does not delete your old cache.
-An explicit `--render-size 1920x1080` can therefore reuse an existing
-1920×1080 cache if the source and other render settings match. Two monitors
-with the same target size do not need separate variants.
+Default `--fit cover` center-crops each input before converting it to ASCII,
+then fills the output raster without stretching. It builds a new variant on
+first use. Explicit `--fit contain` keeps the whole source, retains the
+old cache identity, and can reuse an earlier cache if the target size and
+other render settings match. No old variant is deleted.
 
 `--rebuild-cache` makes a fresh version; `--live` bypasses the cache and uses
 the existing cell-frame playback path; `--clear-cache` removes generated
@@ -57,6 +59,12 @@ controls still apply. Quick builds don't require NumPy or OpenCV; `--live`,
 `--clear-cache`, `--graphics-glyphs`, `--background-fill`, and `--ai-guidance`
 cannot be combined with it. The cache key distinguishes quick builds without
 changing the normal cache identity.
+
+`--sharp-build` is a middle option: it uses a vetted shortlist of printable
+glyph masks to retain edges and fine shapes, fits foreground color, and
+favors the prior glyph when two choices are close. It requires NumPy, not
+OpenCV, and has the same flag restrictions as Quick. Like Quick it keeps
+the source timestamps, frame count, and target raster size.
 
 ## First render and cache playback
 
@@ -273,6 +281,6 @@ The complete measured reports are `output/video_cache/codec_comparison.json`,
   `libx264rgb`. On a build without that encoder, the persistent cache path
   reports the codec error or falls back to live playback; use `--live` or a
   PyAV/FFmpeg build with `libx264rgb` enabled.
-- The cache raster matches the selected startup size. The compositor fits the
-  running frame without cropping or stretching if the viewport changes.
-  Restart to choose the new native size; no rebuild interrupts playback.
+- The cache raster matches the selected startup size. If the viewport changes, it fits the running
+  raster uniformly (cropped for cover, whole frame for contain). Restart to
+  reframe for the new native size; no rebuild interrupts playback.

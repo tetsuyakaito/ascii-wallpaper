@@ -58,12 +58,18 @@ window size in desktop coordinates. On Niri, a matching output mode gives
 the native pixel size even with fractional scaling. Otherwise GTK monitor
 geometry and its integer scale factor supply the target.
 
-A 1920×1200 panel gets a 1920×1200 render, with no special flags. The
-source keeps its proportions: 16:9 video is centered with margins above and
-below on this 16:10 panel. `--render-size 1920x1080` chooses a fixed raster
-instead, without changing the desktop resolution. `--width 80` chooses 80
-ASCII columns, not 80 screen pixels. If you switch display modes during
-playback, restart to regenerate the grid at the new native size.
+A 1920×1200 panel gets a 1920×1200 render with no special flags. The
+default `--fit cover` crops the input around its center before converting
+to ASCII. For a 1920×1080 source on this panel it removes 96 source pixels
+from each side. It scales uniformly, never stretching: circles stay round.
+Use `--fit contain` to preserve the whole source and see margins instead.
+
+`--render-size 1920x1080` chooses a fixed raster without actually changing
+the desktop resolution. If the aspect differs from the screen, cover may
+crop again at playback. `--width 80` chooses 80 ASCII columns, not 80 screen
+pixels; cover enlarges the grid to fill the screen even at a lower column
+count. If you switch display modes during playback, restart to select the
+new native raster and reframe the source.
 
 ## Manual check performed
 
@@ -80,10 +86,9 @@ pipelines as preview mode respectively.
 Wallpaper mode now calculates its default cell grid from the active display,
 source aspect ratio, and the selected font's measured cell dimensions. For
 DejaVu Sans Mono 16 px (10×19 cells) on 1920×1080, a 16:9 source uses a
-190×56 grid. A portrait image uses fewer columns so its full proportions stay
-visible. Pass `--width N` to override the automatic column count. The output
-is contain-fitted without cropping or distortion; empty margins show the
-configured background.
+190×56 grid. Pass `--width N` to override the automatic column count.
+For portraits, use `--fit contain` if keeping the full framing matters
+more than filling the display.
 
 Wallpaper and preview default to printable ASCII text for all three presets.
 `--quality {fast,balanced,detailed}` controls enhancement. Still images default
