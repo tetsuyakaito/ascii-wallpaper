@@ -1,150 +1,84 @@
-<div align="center">
-  <h1>ASCII Wallpaper Engine</h1>
-  <p><i>Pixels are overrated.</i></p>
-  <p>Turn images and videos into colored text. Preview the result or put it on your Linux desktop.</p>
-  <p>
-    <a href="#in-action">Demo</a> ·
-    <a href="#quick-start">Quick start</a> ·
-    <a href="#linux-wallpaper-mode">Wallpaper</a> ·
-    <a href="#how-it-works">Architecture</a>
-  </p>
-</div>
+# ASCII Wallpaper
 
-## In action
+Turn a photo or video into colored text that plays behind your windows on Linux.
 
-![Procedural mountain landscape and its colored ASCII conversion](docs/assets/procedural-demo.svg)
+## Requirements
 
-This 72 × 24 illustration shows the converter's output for an original
-mathematical landscape, not a captured wallpaper session. Recreate it with
-`.venv/bin/python docs/generate_demo.py`. See the
-[generator](docs/generate_demo.py) and [visual quality audit](docs/visual_quality_audit.md).
+- Git and Python **3.12 or newer**, with `venv` and `pip`.
+- GTK 3 and your distribution’s Python bindings for PyGObject and Cairo. Use the distribution’s Python to create the virtual environment so the GTK bindings match.
+- **Wayland:** GTK Layer Shell and a compatible compositor, such as Niri. GNOME on Wayland does not support the required protocol.
+- **X11:** a window manager that honors desktop-window hints. GTK Layer Shell is not needed.
 
-## Quick start
+On Arch with Niri, install the desktop dependencies:
 
-Clone the repository and launch a preview. The wrapper creates the virtual
-environment and installs the [runtime dependencies](requirements.txt)
-when needed. It works from Bash, Zsh, and Fish without activation.
+```sh
+sudo pacman -S --needed gtk3 python-gobject python-cairo gtk-layer-shell
+```
+
+## Install and run
 
 ```sh
 git clone https://github.com/tetsuyakaito/ascii-wallpaper.git
 cd ascii-wallpaper
-./run_preview.sh samples/img1.jpg --width 120
-./run_preview.sh samples/vid1.mp4 --width 80 --loop
-```
-
-Or set up the environment manually. Using the venv interpreter directly works
-in Bash, Zsh, and Fish:
-
-```sh
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
-.venv/bin/python preview.py samples/vid1.mp4 --width 80
-```
-
-If you prefer activation, use `source .venv/bin/activate` in Bash/Zsh or
-`source .venv/bin/activate.fish` in Fish.
-
-## Linux wallpaper mode
-
-Wallpaper mode runs in the foreground and leaves your normal windows and
-input alone. It needs GTK 3 and PyGObject. Wayland also needs GTK Layer Shell
-and a compatible compositor such as Niri; X11 needs a window manager that
-honors the desktop window hint. See [Linux setup and backend limits](docs/linux_wallpaper_mode.md).
-
-```sh
-.venv/bin/python wallpaper.py samples/img2.jpg
 .venv/bin/python wallpaper.py samples/vid1.mp4
-.venv/bin/python wallpaper.py samples/vid1.mp4 --sharp-build
-.venv/bin/python wallpaper.py samples/vid1.mp4 --quick-build
-.venv/bin/python wallpaper.py samples/vid1.mp4 --fit contain
 ```
 
-Stop it with **Ctrl+C** in the launching terminal. Videos loop by default;
-use `--no-loop` to play once.
+Run it from a terminal in your graphical session. The first video run builds a cache before playback. Leave the terminal open; **Ctrl+C** stops the wallpaper. Videos loop by default and play without audio. Add `--no-loop` to play once.
 
-- **Screen fit:** The default `--fit cover` uses the selected monitor's size
-  and center-crops without stretching. A 1920×1200 panel renders to 1920×1200.
-  Use `--fit contain` to see the whole source with margins. Set
-  `--render-size 1920x1080` to choose a fixed raster; `--width 80` controls
-  ASCII columns, not display pixels.
-- **Video builds:** Regular builds use the full matcher. `--sharp-build` keeps
-  more stroke detail than `--quick-build`, which chooses glyphs by cell
-  brightness. Both are opt-in printable-ASCII builds that keep the original
-  frame timing and target resolution.
-- **Caching:** The first run renders the video to lossless RGB H.264/MKV on the
-  CPU. Later launches with the same settings reuse that raster, avoiding
-  per-frame glyph conversion. Build modes and fit settings have separate caches.
-  Use `--rebuild-cache` to regenerate, `--live` to bypass the cache, or
-  `--clear-cache` to remove cached variants for that source.
-
-See [cache behavior, requirements and benchmarks](docs/persistent_video_cache.md)
-for codec details and what affects performance. Optional Gemini guidance is
-off unless you pass `--ai-guidance` and configure it; see the
-[scene guidance guide](docs/ai_assisted_adaptive_rendering.md) before enabling it.
-
-## Render quality
-
-Preview and wallpaper default to colored printable letters, digits, and
-symbols on a black canvas. Use `--quality fast` for no tone enhancement,
-`--quality balanced` for moderate sharpening, or `--quality detailed` for
-stronger sharpening. Stills default to `detailed`; videos default to `balanced`.
-
-Use `--graphics-glyphs` to opt into Unicode blocks and shades with `balanced`,
-or also Braille with `detailed`. `--background R,G,B` sets the overall canvas
-color; `--background-fill` separately paints each cell's fitted background.
-Matching caches are reusable. See the
-[quality presets and benchmarks](docs/wallpaper_1080p_quality.md).
-
-## More ways to use it
+For an animated still image instead:
 
 ```sh
-# Print a still image as colored ASCII in the terminal.
-.venv/bin/python converter.py samples/img1.jpg --width 100 --color-mode truecolor
-
-# Preview a video in a regular window. Space pauses, R restarts, Esc exits.
-.venv/bin/python preview.py samples/vid1.mp4 --loop --show-fps
-
-# Export a still-image animation to a GIF from the checkout.
-.venv/bin/python -m examples.gif_showcase samples/img1.jpg --output /tmp/ascii-demo.gif
+.venv/bin/python wallpaper.py samples/img1.jpg
 ```
 
-Run any command with `--help` for its options. Preview video looping is opt-in;
-`--fps` controls still animation, not video timestamps.
+Swap in your own file, with quotes around paths containing spaces.
 
-## How it works
+## Fit and appearance
 
-Still images become RGB glyph grids, which a time-based animation engine
-animates with waves, shimmer and light sweeps. Video takes a separate path:
-PyAV decodes source timestamps; each frame becomes its own ASCII grid.
-Playback follows those timestamps without adding artificial motion.
+| To change… | Use |
+| --- | --- |
+| How the image fills the screen | The default `--fit cover` center-crops without stretching. `--fit contain` keeps the whole image with margins. |
+| How many characters you see | `--width 120` sets 120 ASCII columns, not 120 pixels. Fewer columns give larger characters and less work per frame. |
+| The render size | It’s detected from the monitor at launch. Use `--render-size 1920x1200` to override it without changing the desktop resolution. Restart after changing display modes. |
+| Sharpening | `--quality fast` skips tone enhancement; `balanced` applies moderate sharpening (video default); `detailed` sharpens more (still-image default). |
+| Characters and color | The default is printable colored text on black. `--graphics-glyphs` adds blocks and shades at `balanced`, plus Braille at `detailed`. Use `--color-mode monochrome` or `--color-mode 256color` instead of the default truecolor. |
+| Background | `--background 12,18,24` sets the canvas color. `--background-fill` is separate: it paints each character cell. Leave it off if you want just colored text. |
 
-```mermaid
-flowchart LR
-    I[Still image] --> G[RGB glyph grid] --> A[Animation engine] --> R[Pygame rendering]
-    A --> F[GIF export]
-    V[Video file] --> P[Timestamped PyAV frames] --> M[Glyph matching] --> R
-    R --> W[Preview window or GTK wallpaper]
-    R --> C[Optional lossless video cache] --> W
-```
+## Video speed and cache
 
-Under the hood: [video support](docs/video_support.md),
-[direction-aware video rendering](docs/living_ascii_video_rendering.md), and
-[the engine handover](ASCII_Wallpaper_Engine_Handover.md).
+Normal mode builds a lossless video of the rendered text on the CPU, then plays that result. Run the same source with the same render settings next time to reuse it. A different size, fit, or build mode can create a new cache.
 
-## Development and limitations
+- **A faster first build:** add `--sharp-build` to retain edge detail, or `--quick-build` if you’re okay with simpler character shapes. These are separate build modes, not the same output accelerated. Neither works with `--live`, graphics glyphs, per-cell background fill, or AI guidance.
+- **Refresh or bypass:** `--rebuild-cache` regenerates the selected version; `--live` skips the saved video and converts frames during playback.
+- **Free disk space:** `.venv/bin/python wallpaper.py samples/vid1.mp4 --clear-cache` removes all saved versions of that video, not the original. Caches normally live in `~/.cache/ascii-wallpaper/pre-rendered/`.
+
+No API key is needed. Optional `--ai-guidance` is off by default. If you enable it and set `GEMINI_API_KEY`, sampled frames are sent to Google; read the [guidance notes](docs/ai_assisted_adaptive_rendering.md) first.
+
+## If something goes wrong
+
+- **GTK or display error:** check that you’re in a graphical session, installed the desktop dependencies, and built `.venv` with the matching system Python.
+- **Unsupported Wayland compositor:** wallpaper mode needs layer-shell. Installing its library doesn’t add that protocol to GNOME Wayland.
+- **Slow on the first run:** start with the short sample video. For your own video, try fewer columns or `--sharp-build`. Watch for the cache message when you run it again.
+- **Multiple monitors:** wallpaper mode selects one display. It doesn’t manage different wallpapers per monitor or start automatically on login.
+
+Run `.venv/bin/python wallpaper.py --help` for all flags. For a bug report, include the command, Python version, desktop/compositor, and terminal error.
+
+[Linux setup and display limits](docs/linux_wallpaper_mode.md) · [Cache format](docs/persistent_video_cache.md) · [Quality and benchmarks](docs/wallpaper_1080p_quality.md) · [Video rendering](docs/video_support.md)
+
+## Development
 
 ```sh
 .venv/bin/python -m pip install -r requirements-dev.txt
-SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy .venv/bin/python -m pytest -q
+env SDL_AUDIODRIVER=dummy SDL_VIDEODRIVER=dummy .venv/bin/python -m pytest -q
 ```
 
-[Packaging metadata](pyproject.toml) supports the installed `ascii-preview`
-and `ascii-wallpaper` commands. Optical flow is optional. There is no audio,
-desktop autostart service, or wallpaper management across multiple monitors.
-First builds can be CPU-intensive, and playback performance depends on the
-source, font, grid size, and desktop.
+Tests that cover optional optical flow also use [requirements-optical-flow.txt](requirements-optical-flow.txt). See [third-party notices](THIRD_PARTY_NOTICES.md); the repository does not currently have a project license file.
 
-Feedback and bug reports are welcome. Include the source format, command,
-Python version and desktop environment when you [open an issue](https://github.com/tetsuyakaito/ascii-wallpaper/issues).
-See [third-party notices](THIRD_PARTY_NOTICES.md). The project has no license
-file; check with the owner before assuming permission to reuse it.
+## Ideas for later
+
+- Check desktop support and report missing dependencies before a user starts.
+- Show the disk usage of cached videos before asking users to clear them.
+
+These are ideas, not shipped features.
