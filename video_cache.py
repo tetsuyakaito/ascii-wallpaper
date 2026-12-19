@@ -37,10 +37,10 @@ from video_source import VideoSource, VideoSourceError
 # Changing the raster resolution requires bumping CACHE_ALGORITHM_VERSION.
 PRE_RENDER_RESOLUTION = (1920, 1080)
 # Bumped whenever matcher / direction / guidance output changes cached pixels.
-# v3: quality presets, extended Unicode/Braille atlases, detail enhancement,
-# and per-cell background fill. v2 caches must never alias this output.
-CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v3"
-GLYPH_MATCHER_VERSION = "font-atlas-pixel-and-direction-v3"
+# v4: ink-only glyphs are fitted against the actual canvas, not an unpainted
+# local estimate. Older caches must never alias the corrected output.
+CACHE_ALGORITHM_VERSION = "wallpaper-ascii-raster-v4"
+GLYPH_MATCHER_VERSION = "font-atlas-pixel-and-direction-v4"
 # RGB H.264 at CRF 0 is lossless. It preserves rendered pixels while using
 # inter-frame compression, which is smaller and faster than PNG-in-AVI.
 VIDEO_ENCODER = "libx264rgb"

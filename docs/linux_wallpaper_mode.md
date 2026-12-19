@@ -80,8 +80,8 @@ selected font can actually render; Braille patterns are synthesized from dot
 geometry and work even with fonts that lack Braille coverage.
 
 By default only colored glyph ink is painted and the cell background stays
-empty/transparent to the configured desktop background. Flat regions render as
-blank cells. `--background-fill` opts in to painted per-cell background
+empty against the configured wallpaper background. Cells matching that
+background can stay blank. `--background-fill` opts in to painted per-cell background
 rectangles (a separate cache identity), while `--glyph-only` is an explicit
 spelling of the default ink-only behavior. `--background` controls the surface
 color behind, and around, the glyphs.
@@ -94,8 +94,8 @@ matching remains CPU-intensive and the measured historical ASCII-only path did
 not sustain real-time 30 FPS on the tested machine. Braille and per-cell
 background fitting add further cost. Use `--quality balanced` or `--quality
 fast`, `--width` for a smaller grid, or the persistent cache when playback
-fluidity matters more than maximum detail. Existing v2 video caches are
-invalid for the v3 preset-aware identity and are rebuilt on first use.
+fluidity matters more than maximum detail. Older video caches aren’t reused by the v4 ink-only matcher and are rebuilt
+on first use.
 
 GTK Layer Shell's platform support and API are documented by the
 [upstream project](https://github.com/wmww/gtk-layer-shell). Niri documents

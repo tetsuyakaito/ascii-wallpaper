@@ -9,12 +9,11 @@ override the automatic column count.
 
 The glyph atlas rasterizes candidate glyphs with the selected font and
 antialias setting. Unsupported and identical masks are removed, and remaining
-glyphs are ordered by measured ink coverage. The matcher fits both a per-cell
-background color and foreground ink color, and prefers blank cells for flat
-regions instead of forcing dense glyphs there. Only glyph ink is painted by
-default; cell backgrounds remain empty. `--background-fill` opts into painted
-is drawn and the rest of each cell stays transparent to the configured
-background. Image wallpapers use pixel-matched base cells before entering the
+glyphs are ordered by measured ink coverage. By default the matcher fits glyph
+ink against the configured wallpaper background; cells matching that background
+can stay blank. `--background-fill` instead fits and paints a per-cell background,
+so a flat region can be represented by a blank glyph over its own color. Image
+wallpapers use pixel-matched base cells before entering the
 existing `AnimationEngine`; video frames use the same matcher after the existing
 direction/flow analysis and go directly to the renderer. Video never uses
 `AnimationEngine`. The matcher uses font-mask RGB error, local orientation and
@@ -78,7 +77,7 @@ the cache flags `--rebuild-cache`, `--live`, and `--clear-cache`; optional
 Gemini guidance follows `GEMINI_API_KEY` and can be disabled with
 `--no-ai-guidance`. See
 [`persistent_video_cache.md`](persistent_video_cache.md) for cache behavior,
-including the v3 cache identity that includes preset and background fill.
+including the v4 cache identity that includes preset and background fill.
 
 ## Visual comparison
 
@@ -184,9 +183,9 @@ claims.
 - Per-cell background fill increases the amount of encoded raster detail.
   Lossless cache files may therefore grow, and `--glyph-only` produces a more
   compact, transparent-ink raster.
-- The cache algorithm identity is now v3 and includes the selected preset and
-  background-fill mode. v2 and older entries do not alias v3 output; expect
-  one cache rebuild per preset/background-fill variant after upgrading.
+- Cache version v4 includes the selected preset and background-fill mode.
+  Older entries aren’t reused after the ink-only matcher change; expect one
+  cache rebuild per selected variant after upgrading.
 - The historical measurements above were recorded before presets and per-cell
   background fill. They remain useful baselines, not predictions for the new
   default configurations.

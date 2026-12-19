@@ -86,14 +86,14 @@ path.
   automatic levels and stronger unsharp masking.
 
 By default only the colored glyphs are drawn; cell backgrounds stay empty and
-transparent to the configured background. Flat regions are rendered as blank
-cells. Pass `--background-fill` to opt in to painted per-cell background
+transparent to the configured background. Cells matching that background can
+stay blank; other tones are drawn with glyph ink. Pass `--background-fill` to opt in to painted per-cell background
 rectangles (a separate cache identity). Extended Unicode glyphs that
 the active font cannot rasterize distinctly are filtered; Braille patterns are
 synthesized from dot geometry and work even when the font lacks Braille glyphs.
 Detailed/Braille matching is slower than ASCII matching,
 especially for video; reduce `--width` or choose a lighter preset for smoother
-playback. Persistent video caches are versioned (v3); caches from earlier
+playback. Persistent video caches are versioned (v4); caches from earlier
 versions are rebuilt rather than reused. See
 [`docs/wallpaper_1080p_quality.md`](docs/wallpaper_1080p_quality.md) for preset
 details, benchmarks, and limitations.

@@ -250,20 +250,29 @@ def test_flat_bright_cell_prefers_space_with_fill_not_densest_glyph() -> None:
     assert all(cell.character == " " for row in fitted for cell in row)
     assert all(cell.background == (220, 220, 220) for row in fitted for cell in row)
 
-    # Glyph-only still uses a local background estimate internally, but does
-    # not paint it. Flat cells stay blank instead of generating checkerboard
-    # ink; their emitted backgrounds remain None.
-    grain_only, _ = match_image_cells(
-        image, cells, atlas, preset=PRESETS["fast"], background_fill=False
+
+@pytest.mark.parametrize("disable_numpy", [False, True])
+@pytest.mark.parametrize("shade, canvas, expected", [
+    (220, 0, "@"),
+    (20, 0, "@"),
+    (0, 0, " "),
+    (50, 150, "@"),
+    (50, 50, " "),
+])
+def test_glyph_only_matches_the_actual_canvas(monkeypatch, disable_numpy, shade, canvas, expected):
+    if disable_numpy:
+        monkeypatch.setitem(sys.modules, "numpy", None)
+    else:
+        pytest.importorskip("numpy")
+    color = (shade,) * 3
+    fitted, _ = match_image_cells(
+        _glyph_image(4, 4, color), _cell_grid(2, 2), _solid_atlas(),
+        preset=PRESETS["fast"], background_fill=False, background_color=(canvas,) * 3,
     )
-    assert all(cell.character == " " for row in grain_only for cell in row)
-    assert all(cell.background is None for row in grain_only for cell in row)
-    dark, _ = match_image_cells(
-        _glyph_image(4, 4, (20, 20, 20)), cells, atlas,
-        preset=PRESETS["fast"], background_fill=False,
-    )
-    assert all(cell.character == " " for row in dark for cell in row)
-    assert all(cell.background is None for row in dark for cell in row)
+    assert all(cell.character == expected for row in fitted for cell in row)
+    assert all(cell.background is None for row in fitted for cell in row)
+    if expected != " ":
+        assert all((cell.red, cell.green, cell.blue) == color for row in fitted for cell in row)
 
 
 def test_flat_region_keeps_blank_cells_against_diversity_tiebreak() -> None:
@@ -451,7 +460,7 @@ def test_matcher_version_agrees_with_video_cache() -> None:
     from video_cache import GLYPH_MATCHER_VERSION
 
     assert MATCHER_ALGORITHM_VERSION == GLYPH_MATCHER_VERSION
-    assert MATCHER_ALGORITHM_VERSION == "font-atlas-pixel-and-direction-v3"
+    assert MATCHER_ALGORITHM_VERSION == "font-atlas-pixel-and-direction-v4"
 
 
 def test_render_preset_metadata_keeps_public_contract() -> None:

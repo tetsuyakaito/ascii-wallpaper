@@ -29,7 +29,7 @@ PRINTABLE_ASCII = "".join(chr(codepoint) for codepoint in range(32, 127))
 _LUMA_WEIGHTS = (0.299, 0.587, 0.114)
 # Bumped whenever matcher output changes so pre-rendered caches cannot reuse
 # pixels produced by an older scoring model.
-MATCHER_ALGORITHM_VERSION = "font-atlas-pixel-and-direction-v3"
+MATCHER_ALGORITHM_VERSION = "font-atlas-pixel-and-direction-v4"
 _DETAIL_GUIDANCE_WEIGHT = 0.03
 _FAMILY_GUIDANCE_WEIGHT = 0.05
 _GUIDANCE_FAMILIES = ("directional", "texture", "edge", "simple", "tonal")
@@ -368,13 +368,12 @@ def match_image_cells(
         density_penalty = 0.0
         detail_weight = 1.0
     elif preset is not None:
-        # The preset always uses an estimated local background to decide
-        # between a clean blank cell and a detail glyph. It is painted only if
-        # requested; the project default is colored ink on an empty background.
+        # Score glyphs against the same background the renderer will paint.
+        # An unpainted local estimate can wrongly make a blank glyph look exact.
         paint_background = (
             preset.background_fill if background_fill is None else background_fill
         )
-        assist_background = True
+        assist_background = paint_background
         coverage_tiebreak = preset.coverage_tiebreak
         density_penalty = 0.0
         detail_weight = preset.detail_weight

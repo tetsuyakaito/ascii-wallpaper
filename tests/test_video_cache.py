@@ -824,13 +824,13 @@ def test_quality_presets_and_glyph_only_have_distinct_cache_keys(
     }
     assert len(keys) == 3
 
-    # A v2 identity (old algorithm and matcher versions) must never alias v3.
-    old = json.loads(json.dumps(settings_balanced))
-    old["algorithm_version"] = "wallpaper-ascii-raster-v2"
-    old["glyphs"]["matcher"] = "font-atlas-pixel-and-direction-v2"
-    assert cache.identify(vfr_video, old).key != cache.identify(
-        vfr_video, settings_balanced
-    ).key
+    # Old ink-only rasters must not alias the same preset with corrected pixels.
+    new_key = cache.identify(vfr_video, settings_glyph_only).key
+    for version in (2, 3):
+        old = json.loads(json.dumps(settings_glyph_only))
+        old["algorithm_version"] = f"wallpaper-ascii-raster-v{version}"
+        old["glyphs"]["matcher"] = f"font-atlas-pixel-and-direction-v{version}"
+        assert cache.identify(vfr_video, old).key != new_key
 
 
 def test_probe_encoder_available_in_test_environment() -> None:

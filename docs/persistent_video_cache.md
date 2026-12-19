@@ -34,8 +34,8 @@ fill mode (`--glyph-only` or default), color and background, fit mode,
 algorithm versions (including the matcher version), optional flow backend, and
 AI mode/model form the cache identity. Source hashing is chunked. A changed
 source at the same path or a relevant render setting creates a different cache
-key. The cache algorithm version is now v3; v2 and older entries do not alias
-v3 output, so the first launch after upgrading rebuilds the required variant.
+key. Cache version v4 fixes ink-only matching against the actual canvas.
+Older entries do not alias v4 output, so the first launch rebuilds the variant.
 
 ## First render and cache playback
 
@@ -183,10 +183,8 @@ cache format changed from `.avi` to `.mkv`. An exact-settings legacy PNG/AVI
 entry with the current algorithm version is repacked from its already-rendered
 frames on the next normal launch; conversion and glyph matching are skipped.
 The old pair is removed only after the replacement has passed frame, RGB-pixel,
-timestamp, and metadata checks. The cache algorithm/matcher identity is now v3
-after the preset-aware matcher, extended glyph, and per-cell background-fill
-changes. v2 and older entries do not alias v3 output; clear stale variants or
-let them be rebuilt. Other settings and preset variants remain until used or
+timestamp, and metadata checks. Older entries do not alias v4 output.
+Other settings and preset variants remain until used or
 cleared. `--rebuild-cache` skips migration and performs a fresh raster render
 (a failed forced rebuild preserves the previous valid cache). No display
 resolution is silently reduced.
@@ -224,7 +222,7 @@ The complete measured reports are `output/video_cache/codec_comparison.json`,
 
 - The old PNG/AVI sample cache is approximately 618.5 MiB for 13.1 seconds. An
   exact-settings current-algorithm PNG/AVI cache is replaced by a validated
-  H.264 cache on the next normal launch; pre-v3 entries and unrelated
+  H.264 cache on the next normal launch; pre-v4 entries and unrelated
   resolution/color/AI/preset variants remain until cleared or rebuilt. New
   H.264 caches were 86% smaller in the 90-frame codec comparison; longer-clip
   size varies with rendered content.
