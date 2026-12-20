@@ -1,6 +1,12 @@
 # ASCII Wallpaper
 
-Turn a photo or video into colored text that plays behind your windows on Linux.
+Turn photos and videos into animated ASCII wallpapers on Linux.
+
+![Sunset over water rendered in moving, colored ASCII characters](docs/sunset.webp)
+
+*The water, birds and sky fit into 119 columns and 33 rows. This loop is a downsampled preview of the engine’s Sharp cache output from an original animation.*
+
+[Install and run](#install-and-run) · [Tune the look](#fit-and-appearance) · [Cache benchmark](#cache-build-benchmark) · [Report a bug](https://github.com/tetsuyakaito/ascii-wallpaper/issues/new)
 
 ## Requirements
 
@@ -20,10 +26,11 @@ sudo pacman -S --needed gtk3 python-gobject python-cairo gtk-layer-shell
 ```sh
 git clone https://github.com/tetsuyakaito/ascii-wallpaper.git
 cd ascii-wallpaper
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements.txt
+sh setup.sh
 .venv/bin/python wallpaper.py samples/vid1.mp4
 ```
+
+The [setup script](setup.sh) creates a local virtual environment if needed, installs Python dependencies and checks the CLI. Install your distro’s desktop dependencies separately. For manual setup, run `python3 -m venv .venv` and `.venv/bin/python -m pip install -r requirements.txt` instead of the script.
 
 Run it from a terminal in your graphical session. The first video run builds a cache before playback. Leave the terminal open; **Ctrl+C** stops the wallpaper. Videos loop by default and play without audio. Add `--no-loop` to play once.
 
@@ -55,6 +62,19 @@ Normal mode builds a lossless video of the rendered text on the CPU, then plays 
 - **Free disk space:** `.venv/bin/python wallpaper.py samples/vid1.mp4 --clear-cache` removes all saved versions of that video, not the original. Caches normally live in `~/.cache/ascii-wallpaper/pre-rendered/`.
 
 No API key is needed. Optional `--ai-guidance` is off by default. If you enable it and set `GEMINI_API_KEY`, sampled frames are sent to Google; read the [guidance notes](docs/ai_assisted_adaptive_rendering.md) first.
+
+## Cache build benchmark
+
+One headless Linux run of the sunset above at commit `3355d18`, using the project’s Pygame rasterizer and cache builder on a virtual AMD EPYC 7763 host. Input and output were 960 × 540, with 100 frames at 20 fps, DejaVu Sans Mono 13 px and `--sharp-build`. AI guidance was off.
+
+| First build | Measured |
+| --- | ---: |
+| Cache generation including validation | 117.6 s |
+| CPU time across threads during the cache call | 396.3 s |
+| Peak resident memory of the process | 138.7 MiB |
+| Encoded cache | 13.4 MiB |
+
+These numbers cover conversion on one shared host. Desktop playback, compositor load and GPU usage were outside the test. For a cheaper first experiment, try a short source with `--quick-build`.
 
 ## If something goes wrong
 
